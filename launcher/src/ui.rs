@@ -223,6 +223,12 @@ pub struct Ui {
     pub focus: Option<u64>,
     /// left / right are taken by the focused control (sliders); navigation ignores them
     pub lock_x: bool,
+    /// the wheel belongs to the screen (avatar grid), so it must not move the focus
+    pub lock_wheel: bool,
+    /// focus came from the mouse hovering this id, not from a button or key
+    pub hover_id: Option<u64>,
+    /// presses made by clicking an on-screen hint or back button; the app feeds them back in
+    pub virtual_btns: Vec<Btn>,
     items: Vec<(u64, Rect)>,
     prev_items: Vec<(u64, Rect)>,
     pub activated: bool,
@@ -264,6 +270,9 @@ impl Ui {
             alpha: 1.0,
             focus: None,
             lock_x: false,
+            lock_wheel: false,
+            hover_id: None,
+            virtual_btns: Vec::new(),
             items: Vec::new(),
             prev_items: Vec::new(),
             activated: false,
@@ -325,7 +334,18 @@ impl Ui {
 
     /// Apply directional navigation using last frame's selectable layout.
     pub fn navigate(&mut self, input: &Input) {
-        for b in &input.pressed {
+        let mut presses: Vec<Btn> = input.pressed.clone();
+        if !self.lock_wheel {
+            // wheel notches act like the D-pad; a row with nothing above or below takes left / right
+            let steps = |v: f32| v.abs().ceil().min(4.0) as usize;
+            for _ in 0..steps(input.wheel) {
+                presses.push(if input.wheel > 0.0 { Btn::Up } else { Btn::Down });
+            }
+            for _ in 0..steps(input.wheel_x) {
+                presses.push(if input.wheel_x > 0.0 { Btn::Right } else { Btn::Left });
+            }
+        }
+        for b in &presses {
             let dir = match b {
                 Btn::Up => Vec2::new(0.0, -1.0),
                 Btn::Down => Vec2::new(0.0, 1.0),
@@ -368,9 +388,47 @@ impl Ui {
             }
             if let Some((_, id)) = best {
                 self.focus = Some(id);
+                self.hover_id = None;
                 self.moved = true;
+            } else if matches!(b, Btn::Up | Btn::Down) && input.pressed.iter().all(|p| p != b) {
+                // wheel with no row above / below: step sideways along a carousel
+                let side = if matches!(b, Btn::Down) { Btn::Right } else { Btn::Left };
+                self.step_dir(side);
             }
         }
+    }
+
+    fn step_dir(&mut self, b: Btn) {
+        let dir = if matches!(b, Btn::Right) { 1.0 } else { -1.0 };
+        let Some(cur) = self.focus.and_then(|f| self.prev_items.iter().find(|i| i.0 == f).map(|i| i.1)) else { return };
+        let mut best: Option<(f32, u64)> = None;
+        for (id, r) in &self.prev_items {
+            let cd = (r.center().x - cur.center().x) * dir;
+            if Some(*id) == self.focus || cd <= 1.0 || (r.center().y - cur.center().y).abs() > cur.h.max(r.h) {
+                continue;
+            }
+            if best.map(|b| cd < b.0).unwrap_or(true) {
+                best = Some((cd, *id));
+            }
+        }
+        if let Some((_, id)) = best {
+            self.focus = Some(id);
+            self.hover_id = None;
+            self.moved = true;
+        }
+    }
+
+    /// True when the mouse clicked inside `r` this frame (for hints and back buttons that are not selectable).
+    pub fn click_zone(&mut self, r: Rect, b: Btn) -> bool {
+        if self.inert || !self.clicked {
+            return false;
+        }
+        let r = r.offset(self.translate.x, self.translate.y);
+        if self.mouse.map(|m| r.contains(m)).unwrap_or(false) {
+            self.virtual_btns.push(b);
+            return true;
+        }
+        false
     }
 
     pub fn finish(&mut self) {
@@ -384,6 +442,7 @@ impl Ui {
     pub fn set_focus(&mut self, id: u64) {
         if self.focus != Some(id) {
             self.focus = Some(id);
+            self.hover_id = None;
         }
     }
 
@@ -397,19 +456,20 @@ impl Ui {
             return false;
         }
         let r = r.offset(self.translate.x, self.translate.y);
-        if let Some(c) = self.clip_stack.last() {
-            // skip items scrolled fully outside the clip region
+        // the mouse only reaches what is visible: a row scrolled under another clip stays navigable
+        // with the stick but cannot be hovered or clicked through whatever is drawn over it
+        let mut mouse_ok = true;
+        if let (Some(c), Some(m)) = (self.clip_stack.last(), self.mouse) {
             let cr = Rect::new((c[0] - self.offset.x) / (self.scale * self.sx), (c[1] - self.offset.y) / self.scale, c[2] / (self.scale * self.sx), c[3] / self.scale);
-            if r.x + r.w < cr.x - 4.0 || r.x > cr.x + cr.w + 4.0 || r.y + r.h < cr.y - 4.0 || r.y > cr.y + cr.h + 4.0 {
-                // still navigable so scroll containers can bring it into view
-            }
+            mouse_ok = cr.contains(m);
         }
         self.items.push((id, r));
         self.last_focus_rect.insert(id, r);
         if let Some(m) = self.mouse {
-            if r.contains(m) {
+            if mouse_ok && r.contains(m) {
                 if self.mouse_moved && self.focus != Some(id) {
                     self.focus = Some(id);
+                    self.hover_id = Some(id);
                     self.moved = true;
                 }
                 if self.clicked {
@@ -435,7 +495,7 @@ impl Ui {
     }
 
     pub fn focus_valid(&self) -> bool {
-        self.focus.map(|f| self.prev_items.iter().any(|i| i.0 == f)).unwrap_or(false)
+        self.focus.map(|f| self.items.iter().chain(self.prev_items.iter()).any(|i| i.0 == f)).unwrap_or(false)
     }
 
     // >> drawing
@@ -593,6 +653,22 @@ impl Ui {
     }
 
     /// The default Xbox selection frame (SelectionBox.png, SliceCenter 19,19,43,43), drawn `pad` px outside `r`.
+    /// A filled stadium (fully rounded ends) from the anti-aliased `stadium_R` art.
+    pub fn pill(&mut self, r: Rect, c: [f32; 3], alpha: f32) {
+        let rad = ((r.h * 0.5).round() as i32).clamp(4, 60);
+        let key = format!("rbxasset://glyphs/v3/stadium_{rad}.png");
+        let (tw, th) = (4.0 * rad as f32, 2.0 * rad as f32);
+        self.nine_slice(&key, r, [rad as f32, 0.0, tw - rad as f32, th], c, alpha);
+    }
+
+    /// The 3px stadium outline at the same radius rules as `pill`.
+    pub fn pill_ring(&mut self, r: Rect, c: [f32; 3], alpha: f32) {
+        let rad = ((r.h * 0.5).round() as i32).clamp(20, 60);
+        let key = format!("rbxasset://glyphs/v3/ring_{rad}.png");
+        let (tw, th) = (4.0 * rad as f32, 2.0 * rad as f32);
+        self.nine_slice(&key, r, [rad as f32, 0.0, tw - rad as f32, th], c, alpha);
+    }
+
     pub fn selection_box(&mut self, r: Rect, pad: f32) {
         self.nine_slice("rbxasset://textures/ui/SelectionBox.png", r.inset(-pad), [19.0, 19.0, 43.0, 43.0], [1.0, 1.0, 1.0], 1.0);
     }

@@ -47,6 +47,11 @@ pub fn build_uri(ticket: &str, target: &JoinTarget) -> String {
 }
 
 pub fn launch(session: &Session, cfg: &Config, target: JoinTarget) -> Result<()> {
+    if let JoinTarget::Place(p) = target {
+        if crate::pcgames::is_pc(p) {
+            return crate::pcgames::launch(p);
+        }
+    }
     let ticket = session.auth_ticket()?;
     let uri = build_uri(&ticket, &target);
     match cfg.launch_mode {

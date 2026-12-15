@@ -1,6 +1,6 @@
 [package]
 name = "xblox-rewind"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 description = "XBLOX: REWIND - a Rust recreation of the 2016 Roblox Xbox One menu, used as a desktop launcher"
 

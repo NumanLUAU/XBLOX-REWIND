@@ -16,6 +16,7 @@ mod input;
 mod launch;
 mod mesh;
 mod party;
+mod pcgames;
 mod rbxl;
 mod scene;
 mod shell;
@@ -280,6 +281,12 @@ impl App {
                         continue;
                     }
                     self.terrain_pending = false;
+                    if let Ok(img) = assets::decode_image(include_bytes!("../assets/terrain/atlas.png")) {
+                        gfx.set_scene_texture(scene::TERRAIN_ATLAS, Some(&img));
+                    }
+                    if let Ok(img) = assets::decode_image(include_bytes!("../assets/terrain/water.png")) {
+                        gfx.set_scene_texture(scene::WATER_ATLAS, Some(&img));
+                    }
                     if let Some(scene) = self.scene.as_mut() {
                         for (i, (center, solid, water)) in chunks.into_iter().enumerate() {
                             if !solid.indices.is_empty() {
@@ -538,6 +545,7 @@ impl App {
     fn apply_config(&mut self) {
         let cfg = &self.shell.cfg;
         strings::set_style(cfg.ui("Uppercase Words") != "Off", cfg.ui("Branding") == "Modern");
+        pcgames::set_mode(cfg.ui("PC Games"));
         self.audio.music_volume = cfg.music_volume;
         self.audio.loop_fading = cfg.ui("Audio Fading") != "Off";
         self.audio.sfx_volume = cfg.sfx_volume;
@@ -744,6 +752,11 @@ impl App {
             self.shell.cfg.fullscreen = fs;
             self.apply_config();
         }
+        // standalone PC mode skips the sign-in screen, so make sure the menu music is running
+        if pcgames::only() && !self.hub.active && self.debug.shot.is_none() && !self.audio.has_music() {
+            self.audio.start_music();
+        }
+        self.audio.set_focused(window.has_focus());
         self.audio.update();
 
         // UI textures
@@ -870,8 +883,12 @@ impl App {
         if capturing {
             std::process::exit(0);
         }
+        let virtual_btns = std::mem::take(&mut ui.virtual_btns);
         self.ui = Some(ui);
         self.input.begin_frame();
+        for b in virtual_btns {
+            self.input.inject(b);
+        }
     }
 }
 
@@ -940,6 +957,7 @@ impl ApplicationHandler for App {
                     g.resize(s.width, s.height);
                 }
             }
+            WindowEvent::Focused(f) => self.audio.set_focused(f),
             WindowEvent::ModifiersChanged(m) => self.input.modifiers(m.state()),
             WindowEvent::KeyboardInput { event, .. } => {
                 let text_mode = self.shell.text_mode();
@@ -952,6 +970,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => self.input.mouse_button(button, state),
+            WindowEvent::MouseWheel { delta, .. } => self.input.mouse_wheel(delta),
             WindowEvent::RedrawRequested => {
                 self.frame();
                 if self.quit {
@@ -1208,8 +1227,33 @@ fn dump(path: &str, filter: Option<&String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn main() -> anyhow::Result<()> {
+/// Writes the Source of every script in a model to `out`, one file per script named after its path.
+fn extract_scripts(path: &str, out: &str) -> anyhow::Result<()> {
+    let dom = rbxl::parse(&std::fs::read(path)?)?;
+    let mut n = 0;
+    for (i, inst) in dom.instances.iter().enumerate() {
+        let Some(rbxl::Value::String(src)) = inst.props.get("Source") else { continue };
+        // a script with children is written as <name>/init so the tree stays a tree
+        let has_kids = !inst.children.is_empty();
+        let mut rel: Vec<String> = dom.full_name(i).split('.').map(|p| p.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")).collect();
+        if has_kids {
+            rel.push("init".into());
+        }
+        let file = std::path::Path::new(out).join(rel.join("/"));
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        let ext = if src.first().map(|b| *b >= 3 && *b <= 7).unwrap_or(false) { "luauc" } else { "luau" };
+        std::fs::write(file.with_extension(ext), src)?;
+        n += 1;
+    }
+    println!("{n} scripts");
+    Ok(())
+}
+
+ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a == "--extract").unwrap_or(false) {
+        return extract_scripts(&args[2], &args[3]);
+    }
     if args.get(1).map(|a| a == "--rawprop").unwrap_or(false) {
         let dom = rbxl::parse(&std::fs::read(&args[2])?)?;
         let inst = dom.instances.iter().find(|i| i.class == args[3]).ok_or_else(|| anyhow::anyhow!("no {}", args[3]))?;
@@ -1250,6 +1294,30 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    // debug: list the PC library and the details of the first game found
+    if args.get(1).map(|a| a == "--pcgames").unwrap_or(false) {
+        pcgames::set_mode("Mixed");
+        let all = pcgames::all();
+        for t in ["Among Us", "Celeste"] {
+            let g = pcgames::sgdb_games(t);
+            println!("sgdb {t}: {:?}", g.iter().take(2).map(|x| (x.id, x.name.clone())).collect::<Vec<_>>());
+            if let Some(f) = g.first() {
+                let i = pcgames::sgdb_icons(f.id, 0, 24);
+                println!("  icons {} first {:?}", i.len(), i.first().map(|x| x.best.clone()));
+            }
+        }
+        println!("steam account: {:?}", pcgames::steam_account().map(|a| a.1));
+        for g in &all {
+            println!("{} | {} | {:?}", g.universe_id, g.name, pcgames::source_of(g.universe_id));
+        }
+        for g in all.iter().take(3).chain(all.iter().filter(|g| pcgames::source_of(g.universe_id).as_deref() == Some("Epic Games")).take(1)) {
+            println!("== {}\nicon: {:?}", g.name, pcgames::icon(g.universe_id));
+            if let Some(d) = pcgames::details(g.universe_id) {
+                println!("creator: {} | rating {} ({}/{}) | shots {} | ach {}/{}\nmore: {:?}\n{}", d.creator, d.rating_text, d.up_votes, d.down_votes, d.screenshots.len(), d.ach_done, d.ach_total, d.more, d.description);
+            }
+        }
+        return Ok(());
+    }
     if args.get(1).map(|a| a == "--audiotest").unwrap_or(false) {
         use rodio::Source;
         let c = Content::new(find_root());
@@ -1276,6 +1344,7 @@ fn main() -> anyhow::Result<()> {
     }
     input::set_icon_set(cfg.icons);
     strings::set_style(cfg.ui("Uppercase Words") != "Off", cfg.ui("Branding") == "Modern");
+    pcgames::set_mode(cfg.ui("PC Games"));
     let debug = Debug {
         shot: arg("--shot").map(PathBuf::from),
         after: arg("--after").and_then(|v| v.parse().ok()).unwrap_or(12.0),

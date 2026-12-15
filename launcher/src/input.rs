@@ -87,6 +87,7 @@ pub struct Input {
     /// left button held (dragging)
     pub mouse_down: bool,
     pub wheel: f32,
+    pub wheel_x: f32,
     /// Right stick / mouse parallax for the background camera, -1..1
     pub look: Vec2,
     /// right stick alone (overscan adjustment), -1..1 with dead zone
@@ -121,6 +122,7 @@ impl Input {
         self.clicked = false;
         self.mouse_moved = false;
         self.wheel = 0.0;
+        self.wheel_x = 0.0;
         self.any_activity = false;
         self.toggle_filter = false;
         self.toggle_hide_ui = false;
@@ -198,6 +200,24 @@ impl Input {
         self.mouse_moved = true;
         let n = (p / window) * 2.0 - 1.0;
         self.look = Vec2::new(n.x, -n.y) * 0.35 + self.pad_look;
+    }
+
+    /// Mouse wheel notches: positive = up/away. Line and pixel deltas are folded together.
+    pub fn mouse_wheel(&mut self, delta: winit::event::MouseScrollDelta) {
+        use winit::event::MouseScrollDelta::*;
+        let (x, y) = match delta {
+            LineDelta(x, y) => (x, y),
+            PixelDelta(p) => (p.x as f32 / 60.0, p.y as f32 / 60.0),
+        };
+        self.wheel += y;
+        self.wheel_x += x;
+        self.any_activity = true;
+    }
+
+    /// A press that came from clicking an on-screen hint; leaves the last-used device alone.
+    pub fn inject(&mut self, b: Btn) {
+        self.pressed.push(b);
+        self.any_activity = true;
     }
 
     pub fn mouse_button(&mut self, b: MouseButton, s: ElementState) {

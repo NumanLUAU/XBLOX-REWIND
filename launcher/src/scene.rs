@@ -31,9 +31,14 @@ pub enum MeshKey {
 
 pub const FLAG_STUDS: u32 = 1;
 pub const FLAG_VERTEX_COLOR: u32 = 2;
+/// Key of the terrain tile atlas in the scene texture table.
+pub const TERRAIN_ATLAS: &str = "terrain://atlas";
 pub const FLAG_TEXTURED: u32 = 4;
 /// material id comes from the vertex (smooth terrain)
 pub const FLAG_TERRAIN: u32 = 8;
+pub const FLAG_WATER: u32 = 16;
+/// Key of the water wave frames in the scene texture table.
+pub const WATER_ATLAS: &str = "terrain://water";
 
 /// SmoothGrid blob, MaterialColors, WaterColor, WaterTransparency
 pub struct TerrainSource {
@@ -537,11 +542,11 @@ impl Scene {
             fallback_scale: Vec3::ZERO,
             color,
             alpha,
-            reflectance: if water { 0.35 } else { 0.0 },
+            reflectance: 0.0,
             material: if water { 272 } else { 256 },
             surfaces: 0,
-            flags: if water { 0 } else { FLAG_TERRAIN | FLAG_VERTEX_COLOR },
-            texture: None,
+            flags: if water { FLAG_WATER } else { FLAG_TERRAIN | FLAG_VERTEX_COLOR },
+            texture: Some(if water { WATER_ATLAS } else { TERRAIN_ATLAS }.to_string()),
             visible: true,
         });
     }

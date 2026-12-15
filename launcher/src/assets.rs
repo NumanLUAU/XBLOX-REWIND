@@ -147,6 +147,10 @@ impl Content {
         if uri.starts_with("rbxasset://") {
             return self.read_local(uri);
         }
+        // pictures of PC games the user added, or their own Steam screenshots
+        if let Some(path) = uri.strip_prefix("file://") {
+            return Ok(std::fs::read(path)?);
+        }
         if uri.starts_with("https://") && !uri.contains("roblox.com/asset") {
             return self.fetch_url(uri);
         }

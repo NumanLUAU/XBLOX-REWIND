@@ -60,6 +60,17 @@ pub const SETTINGS: &[Setting] = &[
         ],
     },
     Setting {
+        name: "PC Games",
+        description: "Standalone mode: lists your Steam, Epic and added PC games.",
+        default: "Off",
+        options: &["On", "Mixed", "Off"],
+        info: &[
+            "Standalone launcher: only your PC games, no Roblox sign-in.",
+            "PC games and Roblox games side by side, PC games first in favorites.",
+            "Only Roblox games are listed.",
+        ],
+    },
+    Setting {
         name: "Search",
         description: "Toggles searching in versions v1.0 and below.",
         default: "On",
@@ -85,20 +96,6 @@ pub const SETTINGS: &[Setting] = &[
         default: "Light",
         options: &["Light", "Dark"],
         info: &["Default Roblox Light theme.", "Default Roblox Dark theme."],
-    },
-    Setting {
-        name: "Renders",
-        description: "Changes Roblox default avatar/catalog renders to mimick a time period.",
-        default: "Current",
-        options: &["2015", "2017", "2019", "2020", "2022", "Current"],
-        info: &[
-            "Initial rendering utilized in the menu.",
-            "R15 was introduced.",
-            "Body colors and light direction changed for bundles.",
-            "Headshots stared forward at you rather then the side as prior.\nThe Legacy Lighting system for the renders were replaced with Voxel.",
-            "The default idle pose changed to the rthro idle pose.",
-            "Current renders, which are dynamic compared to the previous varients.",
-        ],
     },
     Setting {
         name: "Branding",
@@ -196,7 +193,7 @@ const PRESETS: &[Preset] = &[
         subs: &[(
             "Early",
             "Menu was revamped entirely as a secret beta.\nWas exclusive to Xbox Series X/S.",
-            &[("Renders", "Current"), ("Avatar Editor", "2022"), ("Branding", "Modern"), ("Lighting", "After 2022"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v3.0"), ("Age Ratings", "On"), ("Loading Screen", "Current")],
+            &[("Avatar Editor", "2022"), ("Branding", "Modern"), ("Lighting", "After 2022"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v3.0"), ("Age Ratings", "On"), ("Loading Screen", "Current")],
         )],
     },
     Preset {
@@ -206,12 +203,12 @@ const PRESETS: &[Preset] = &[
             (
                 "Mid",
                 "Identical to 2021, but with a new Roblox logo. Also, a new loading screen.",
-                &[("Renders", "2022"), ("Avatar Editor", "2021"), ("Branding", "Modern"), ("Lighting", "After 2022"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2022")],
+                &[("Avatar Editor", "2021"), ("Branding", "Modern"), ("Lighting", "After 2022"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2022")],
             ),
             (
                 "Late",
                 "Avatar Editor added support for accessory adjustment and\ncustom profile pictures. Age Ratings were added.",
-                &[("Renders", "Current"), ("Avatar Editor", "2022"), ("Branding", "Modern"), ("Lighting", "After 2022"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "On"), ("Loading Screen", "Current")],
+                &[("Avatar Editor", "2022"), ("Branding", "Modern"), ("Lighting", "After 2022"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "On"), ("Loading Screen", "Current")],
             ),
         ],
     },
@@ -221,7 +218,7 @@ const PRESETS: &[Preset] = &[
         subs: &[(
             "Early",
             "The new Avatar Editor finally released on Xbox.\nNotably you could search and buy things from the catalog now.",
-            &[("Renders", "2020"), ("Avatar Editor", "2021"), ("Branding", "Modern"), ("Lighting", "After 2020"), ("Robux", "Modern"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2020")],
+            &[("Avatar Editor", "2021"), ("Branding", "Modern"), ("Lighting", "After 2020"), ("Robux", "Modern"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2020")],
         )],
     },
     Preset {
@@ -230,7 +227,7 @@ const PRESETS: &[Preset] = &[
         subs: &[(
             "Mid",
             "Identical to 2019, but the lighting had changed from Legacy\nto the new Voxel lighting.",
-            &[("Renders", "2020"), ("Avatar Editor", "2019"), ("Branding", "Classic"), ("Lighting", "After 2020"), ("Robux", "Modern"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2020")],
+            &[("Avatar Editor", "2019"), ("Branding", "Classic"), ("Lighting", "After 2020"), ("Robux", "Modern"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2020")],
         )],
     },
     Preset {
@@ -240,12 +237,12 @@ const PRESETS: &[Preset] = &[
             (
                 "Mid",
                 "Emotes, among small improvements were added to the Avatar Editor.",
-                &[("Renders", "2019"), ("Avatar Editor", "2019"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2018")],
+                &[("Avatar Editor", "2019"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2018")],
             ),
             (
                 "Late",
                 "Robux had its icon and branding changed.",
-                &[("Renders", "2019"), ("Avatar Editor", "2019"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Modern"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2018")],
+                &[("Avatar Editor", "2019"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Modern"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2018")],
             ),
         ],
     },
@@ -255,7 +252,7 @@ const PRESETS: &[Preset] = &[
         subs: &[(
             "Mid",
             "Identical to 2017, but with a new Avatar Editor background,\nwords now being lowercase, and loading screen changes.",
-            &[("Renders", "2017"), ("Avatar Editor", "2018"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2018")],
+            &[("Avatar Editor", "2018"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Late 2017"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2018")],
         )],
     },
     Preset {
@@ -265,17 +262,17 @@ const PRESETS: &[Preset] = &[
             (
                 "Early",
                 "Identical to 2016, but with a brand new logo.",
-                &[("Renders", "2017"), ("Search", "On"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Early 2017"), ("Uppercase Words", "On"), ("Version", "v1.0"), ("Loading Screen", "2015")],
+                &[("Search", "On"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Early 2017"), ("Uppercase Words", "On"), ("Version", "v1.0"), ("Loading Screen", "2015")],
             ),
             (
                 "Mid",
                 "Menu was overhauled a bit, bringing improvements to many things.\nMost notably, a proper Avatar Editor was added and new loading screen.",
-                &[("Renders", "2017"), ("Avatar Editor", "2017"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Early 2017"), ("Uppercase Words", "On"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2017")],
+                &[("Avatar Editor", "2017"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Early 2017"), ("Uppercase Words", "On"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2017")],
             ),
             (
                 "Late",
                 "Identical to Mid 2017, but with a slight icon change.",
-                &[("Renders", "2017"), ("Avatar Editor", "2017"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Late 2017"), ("Uppercase Words", "On"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2017")],
+                &[("Avatar Editor", "2017"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Late 2017"), ("Uppercase Words", "On"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2017")],
             ),
         ],
     },
@@ -286,17 +283,17 @@ const PRESETS: &[Preset] = &[
             (
                 "Early",
                 "First ever version of the menu to release public.\nIdentical to 2015 feature-wise but different visually.",
-                &[("Renders", "2015"), ("Search", "Off"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Early 2016"), ("Uppercase Words", "On"), ("Version", "v1.0"), ("Loading Screen", "2015")],
+                &[("Search", "Off"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Early 2016"), ("Uppercase Words", "On"), ("Version", "v1.0"), ("Loading Screen", "2015")],
             ),
             (
                 "Mid",
                 "Identical to Early 2016, but the slogan on the title screen\nchanged to the iconic \"Powering Imagination\".",
-                &[("Renders", "2015"), ("Search", "Off"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Mid 2016"), ("Uppercase Words", "On"), ("Version", "v1.0"), ("Loading Screen", "2015")],
+                &[("Search", "Off"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Mid 2016"), ("Uppercase Words", "On"), ("Version", "v1.0"), ("Loading Screen", "2015")],
             ),
             (
                 "Late",
                 "Searching was added for games.",
-                &[("Renders", "2017"), ("Search", "On"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Mid 2016"), ("Uppercase Words", "On"), ("Version", "v1.0"), ("Loading Screen", "2015")],
+                &[("Search", "On"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Mid 2016"), ("Uppercase Words", "On"), ("Version", "v1.0"), ("Loading Screen", "2015")],
             ),
         ],
     },
@@ -306,7 +303,7 @@ const PRESETS: &[Preset] = &[
         subs: &[(
             "Late",
             "This is a prototype beta version of the menu.\nOnly seen once publically in a Roblox stream.",
-            &[("Renders", "2015"), ("Search", "Off"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Late 2015"), ("Uppercase Words", "On"), ("Version", "v0.5"), ("Loading Screen", "2015")],
+            &[("Search", "Off"), ("Branding", "Classic"), ("Lighting", "Before 2020"), ("Robux", "Classic"), ("Theme", "Late 2015"), ("Uppercase Words", "On"), ("Version", "v0.5"), ("Loading Screen", "2015")],
         )],
     },
 ];
@@ -386,6 +383,8 @@ pub struct Hub {
     /// option the category had when it was opened (B restores the clicked one)
     committed: String,
     cat_scroll: f32,
+    /// eased scale of each category button, 1.0 resting and 1.25 while selected
+    cat_sc: Vec<f32>,
     year_scroll: f32,
     /// fade to black when leaving for the menu
     pub leaving: Option<f32>,
@@ -411,6 +410,7 @@ impl Hub {
             opt: 0,
             committed: String::new(),
             cat_scroll: 0.0,
+            cat_sc: vec![1.0; SETTINGS.len()],
             year_scroll: 0.0,
             leaving: None,
             previews: HashMap::new(),
@@ -945,10 +945,16 @@ impl Hub {
         ui.push_clip(Rect::new(135.0 - 40.0, 760.0, 1650.0 + 80.0, 190.0));
         for (j, &c) in cats.iter().enumerate() {
             let focused = active && self.mode == Mode::List && c == self.cat;
-            let sc = if focused { 1.25 } else { 1.0 };
+            let want = if focused { 1.25 } else { 1.0 };
+            let sc = &mut self.cat_sc[c];
+            *sc += (want - *sc) * 0.25;
+            let sc = *sc;
             let base = Rect::new(x0 + j as f32 * 320.0, 815.0, 300.0, 80.0);
             let r = Rect::new(base.x + base.w * (1.0 - sc) / 2.0, base.y + base.h * (1.0 - sc) / 2.0, base.w * sc, base.h * sc);
             list_button(ui, r, "", focused, false, false);
+            if focused {
+                ui.selection_box(r, 4.0);
+            }
             sheet_icon(ui, CONFIGURE_SHEET, 17, c, focused, Rect::new(r.x + 22.0 * sc, r.y + r.h / 2.0 - 20.0 * sc, 40.0 * sc, 40.0 * sc));
             let t = ui.fit(SETTINGS[c].name, Font::Regular, 30.0 * sc, r.w - 90.0 * sc);
             ui.label(&t, Font::Regular, 30.0 * sc, Rect::new(r.x + 76.0 * sc, r.y, r.w, r.h), Align::Start, Align::Center, if focused { DARK } else { WHITE }, 1.0);
@@ -969,7 +975,7 @@ impl Hub {
     fn preview(&mut self, ui: &mut Ui, r: Rect, cfg: &Config, setting: &str) {
         let kind: &'static str = match setting {
             "Fast Boot" | "Theme" | "Version" | "Screen" => "engagement",
-            "Avatar Editor" | "Avatar Theme" | "Renders" => "tab:1",
+            "Avatar Editor" | "Avatar Theme" => "tab:1",
             "Robux" => "tab:4",
             "Loading Screen" => "loading",
             "Search" | "Age Ratings" => "tab:2",

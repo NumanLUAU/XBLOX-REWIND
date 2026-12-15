@@ -109,10 +109,21 @@ pub fn shader_material(m: u8) -> u32 {
 
 /// One mesh per chunk: (chunk key, solid surface, water surface). Positions are in world studs.
 pub fn build(grid: &Grid, colors: &[u8]) -> Vec<((i32, i32, i32), MeshData, MeshData)> {
+    // Roblox's default MaterialColors (terrain/materials.json base_color), used where the place
+    // stores none
+    const DEFAULTS: [[u8; 3]; 23] = [
+        [0, 0, 0], [0, 0, 0], [106, 127, 63], [63, 127, 107], [127, 102, 63], [138, 86, 62], [143, 126, 95], [139, 109, 79],
+        [102, 108, 111], [101, 176, 234], [195, 199, 218], [137, 90, 71], [58, 46, 36], [30, 30, 37], [102, 92, 59], [232, 156, 74],
+        [115, 123, 107], [132, 123, 90], [129, 194, 224], [115, 132, 74], [198, 189, 181], [206, 173, 148], [148, 148, 140],
+    ];
     let color = |m: u8| -> [u8; 4] {
         let i = m as usize * 3;
-        if i + 2 < colors.len() && m > 1 {
-            [colors[i], colors[i + 1], colors[i + 2], 255]
+        let stored = if i + 2 < colors.len() && m > 1 { [colors[i], colors[i + 1], colors[i + 2]] } else { [0, 0, 0] };
+        if stored != [0, 0, 0] {
+            [stored[0], stored[1], stored[2], 255]
+        } else if (m as usize) < DEFAULTS.len() && m > 1 {
+            let d = DEFAULTS[m as usize];
+            [d[0], d[1], d[2], 255]
         } else {
             [128, 128, 128, 255]
         }
@@ -214,7 +225,7 @@ fn surface_nets(grid: &Grid, chunk: (i32, i32, i32), density: impl Fn((u8, u8)) 
                 m.vertices.push(Vertex {
                     pos: pos.into(),
                     normal: normal.into(),
-                    uv: [shader_material(best.0) as f32, 0.0],
+                    uv: [shader_material(best.0) as f32, best.0 as f32],
                     color: col,
                 });
             }

@@ -1117,7 +1117,7 @@ impl Gfx {
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             shadow_mat: shadow_mat.to_cols_array_2d(),
-            cam_pos: [eye.x, eye.y, eye.z, 0.0],
+            cam_pos: [eye.x, eye.y, eye.z, scene_time()],
             sun_dir: [sun.x, sun.y, sun.z, lighting.brightness],
             ambient: [lighting.ambient.x, lighting.ambient.y, lighting.ambient.z, if shadows_on { 1.0 } else { 0.0 }],
             outdoor: [lighting.outdoor_ambient.x, lighting.outdoor_ambient.y, lighting.outdoor_ambient.z, lights.len() as f32],
@@ -1657,3 +1657,8 @@ impl Frustum {
 }
 
 // >> end << //
+/// Seconds since the first call; drives the water waves.
+fn scene_time() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
+}

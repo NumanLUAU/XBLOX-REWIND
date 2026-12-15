@@ -9,6 +9,9 @@
 //!
 //! Layout numbers come from the Lua (1920x1080 mockup space, inside TitleSafeContainer).
 
+#[path = "pcmanage.rs"]
+mod pcmanage;
+
 // >> imports
 use crate::api;
 use crate::api::{AvatarItem, Friend, GameDetails, GameInfo, Profile, Session, Sort, User};
@@ -265,6 +268,17 @@ pub enum Msg {
     GameWindow(isize),
     GameClosed,
     LoadingInfo(String, String),
+    /// a PC game could not be started
+    PcLaunchFailed(String),
+    SgdbGames(String, Vec<crate::pcgames::SgdbGame>),
+    SgdbIcons(u64, u32, Vec<crate::pcgames::SgdbIcon>),
+    /// a picture for a PC game: downloaded, uploaded or failed (an empty error is a cancelled picker)
+    PcIcon(Result<String, String>),
+    PcExe(String),
+    /// the Steam account's name and avatar for standalone mode
+    PcProfile(String, String),
+    /// a PC game was handed to its launcher: the loading screen gives way to the waiting one
+    PcStarted,
     Profile(u64, Result<Profile, String>),
     Worn(u64, bool, Option<(String, String)>),
     Voted(u64, Option<bool>, Option<bool>, bool),
@@ -279,6 +293,8 @@ enum Screen {
     GameDetail { universe: u64, place: u64, t0: f32, scroll: f32, target: f32 },
     Social { t0: f32, scroll: f32 },
     Settings { t0: f32 },
+    /// the v3.0 Robux packages, opened from the corner icon
+    Robux { t0: f32 },
     Account { t0: f32 },
     Overscan { edges: Vec2, shown: Vec2, last: f32 },
     Achievements { t0: f32 },
@@ -294,6 +310,10 @@ enum Screen {
     Carousel { title: String, back: String, games: Option<Vec<GameInfo>>, query: Option<String>, t0: f32, pos: f32 },
     Profiles { t0: f32, scroll: f32 },
     Help { t0: f32 },
+    /// Manage PC Games: every Steam / Epic / added game
+    ManagePc { t0: f32, scroll: f32 },
+    EditPc(Box<pcmanage::EditState>),
+    IconPicker(Box<pcmanage::PickerState>),
     /// 2016 in-game loading screen while the client starts, then a black "waiting" screen
     /// until the client closes. `window` is when the Roblox window appeared.
     Loading { name: String, creator: String, thumb: Option<String>, icon: Option<String>, t0: f32, launched: bool, error: Option<String>, pids: Vec<u32>, window: Option<f32>, presses: Vec<f32>, stop: Arc<AtomicBool> },
@@ -364,6 +384,8 @@ pub struct Shell {
     wearing: Option<Vec<(u64, String, String)>>,
     tab: usize,
     tab_t0: f32,
+    /// standalone mode (PC Games = On) is set up
+    pc_only_active: bool,
     games_scroll: f32,
     games_row_scroll: HashMap<usize, f32>,
     tx: Sender<Msg>,
@@ -523,6 +545,7 @@ impl Shell {
             wearing: None,
             tab: 0,
             tab_t0: 0.0,
+            pc_only_active: false,
             games_scroll: 0.0,
             games_row_scroll: HashMap::new(),
             tx,
@@ -643,6 +666,7 @@ impl Shell {
             "engagement" => self.stack = vec![Screen::Engagement { leaving: None, authing: false }],
             "tab" => self.tab = n.min(TABS.len() - 1),
             "settings" => self.stack.push(Screen::Settings { t0: -10.0 }),
+            "robux" => self.stack.push(Screen::Robux { t0: -10.0 }),
             "profiles" => {
                 self.accounts = vec![
                     Account { id: 1, name: "Builderman".into(), display_name: "Builderman".into(), cookie: String::new() },
@@ -730,7 +754,11 @@ impl Shell {
     }
 
     pub fn text_mode(&self) -> bool {
-        self.overlay.is_none() && matches!(self.stack.last(), Some(Screen::SignIn { .. }) | Some(Screen::Search { .. }))
+        self.overlay.is_none() && match self.stack.last() {
+                Some(Screen::SignIn { .. }) | Some(Screen::Search { .. }) => true,
+                Some(Screen::EditPc(st)) => st.editing.is_some(),
+                _ => false,
+            }
     }
 
     /// Overscan edge fraction applied to the whole UI root (GameOptionsSettings.OverscanPX/PY).
@@ -757,6 +785,7 @@ impl Shell {
                 Screen::GameDetail { t0, .. }
                 | Screen::Social { t0, .. }
                 | Screen::Settings { t0 }
+                | Screen::Robux { t0 }
                 | Screen::Account { t0 }
                 | Screen::Achievements { t0 }
                 | Screen::Party { t0 }
@@ -897,13 +926,24 @@ impl Shell {
         if need.is_empty() {
             return;
         }
-        if let Some(s) = self.session.clone() {
-            spawn(&self.tx, move || Msg::Icons(s.game_icons(&need).unwrap_or_default()));
+        // PC games need no account: their pictures come from SteamGridDB and Steam
+        let (pc, rb): (Vec<u64>, Vec<u64>) = need.into_iter().partition(|u| crate::pcgames::is_pc(*u));
+        // small batches in parallel, so the first pictures show without waiting for the slowest
+        for chunk in pc.chunks(3) {
+            let chunk = chunk.to_vec();
+            spawn(&self.tx, move || Msg::Icons(chunk.iter().filter_map(|u| crate::pcgames::icon(*u).map(|i| (*u, i))).collect()));
+        }
+        if let (Some(s), false) = (self.session.clone(), rb.is_empty()) {
+            spawn(&self.tx, move || Msg::Icons(s.game_icons(&rb).unwrap_or_default()));
         }
     }
 
     fn want_details(&mut self, universe: u64) {
         if universe == 0 || !self.details_requested.insert(universe) {
+            return;
+        }
+        if crate::pcgames::is_pc(universe) {
+            spawn(&self.tx, move || Msg::Details(universe, crate::pcgames::details(universe).ok_or_else(|| "unknown game".to_string())));
             return;
         }
         if let Some(s) = self.session.clone() {
@@ -995,6 +1035,26 @@ impl Shell {
     }
 
     fn launch(&mut self, ui: &mut Ui, target: JoinTarget, name: String, creator: String, place: Option<u64>) {
+        // a PC game: the same loading screen, then Steam / Epic / the exe starts it
+        if let Some(p) = place.filter(|p| crate::pcgames::is_pc(*p)) {
+            let t0 = ui.time;
+            self.playing = Some((p, None));
+            let detail = self.details.get(&p);
+            let thumb = detail.and_then(|d| d.screenshots.first().cloned());
+            let icon = self.icons.get(&p).cloned();
+            let stop = Arc::new(AtomicBool::new(false));
+            self.push(ui, Screen::Loading { name: name.clone(), creator: creator.clone(), thumb, icon, t0, launched: false, error: None, pids: Vec::new(), window: None, presses: Vec::new(), stop });
+            let tx = self.tx.clone();
+            spawn(&tx, move || match crate::pcgames::launch(p) {
+                Ok(()) => {
+                    // long enough for the loading screen to read as a launch, not a flash
+                    std::thread::sleep(std::time::Duration::from_millis(3500));
+                    Msg::PcStarted
+                }
+                Err(e) => Msg::Launched(Err(e.to_string())),
+            });
+            return;
+        }
         let Some(s) = self.session.clone() else { return };
         let cfg = self.cfg.clone();
         let t0 = ui.time;
@@ -1070,6 +1130,27 @@ impl Shell {
                 });
             }
             Msg::Launched(r)
+        });
+    }
+
+    /// Flip a game's favourite state: PC games on disk, Roblox games through the web API.
+    fn toggle_favorite(&mut self, universe: u64) {
+        let Some(now) = self.details.get(&universe).map(|d| d.is_favorited) else { return };
+        let v = !now;
+        if crate::pcgames::is_pc(universe) {
+            let ok = crate::pcgames::set_favorite(universe, v).is_ok();
+            if let Some(dd) = self.details.get_mut(&universe) {
+                dd.is_favorited = if ok { v } else { now };
+            }
+            return;
+        }
+        let Some(sess) = self.session.clone() else { return };
+        if let Some(dd) = self.details.get_mut(&universe) {
+            dd.is_favorited = v;
+        }
+        spawn(&self.tx, move || {
+            let ok = sess.set_favorite(universe, v).is_ok();
+            Msg::Favorited(universe, v, ok)
         });
     }
 
@@ -1397,7 +1478,7 @@ impl Shell {
                 }
                 Msg::Launched(r) => {
                     if r.is_ok() {
-                        if let Some((place, _)) = self.playing {
+                        if let Some((place, _)) = self.playing.filter(|(p, _)| !crate::pcgames::is_pc(*p)) {
                             self.ach.played_game(place);
                             // FoursCompany: three friends already in that place
                             let here = self.friends.as_ref().map(|f| f.iter().filter(|f| f.place_id == Some(place)).count()).unwrap_or(0);
@@ -1448,6 +1529,32 @@ impl Shell {
                         self.pop(ui);
                         ev.focus_self = true;
                     }
+                }
+                Msg::SgdbGames(t, g) => self.on_sgdb_games(t, g),
+                Msg::SgdbIcons(g, p, i) => self.on_sgdb_icons(g, p, i),
+                Msg::PcIcon(r) => self.on_pc_icon(ui, r),
+                Msg::PcExe(p) => self.on_pc_exe(p),
+                Msg::PcProfile(n, a) => {
+                    if self.pc_only_active {
+                        if !n.is_empty() {
+                            self.user = Some(User { id: 1, name: n.clone(), display_name: n });
+                        }
+                        if !a.is_empty() {
+                            self.avatar_full = Some(a.clone());
+                            self.avatar = Some(a);
+                        }
+                    }
+                }
+                Msg::PcStarted => {
+                    if let Some(Screen::Loading { window, launched, .. }) = self.stack.last_mut() {
+                        *launched = true;
+                        if window.is_none() {
+                            *window = Some(ui.time);
+                        }
+                    }
+                }
+                Msg::PcLaunchFailed(e) => {
+                    self.overlay = Some(Overlay::Error { def: s::info("Launch failed", &e), t0: ui.time });
                 }
                 Msg::LoadingInfo(n, c) => {
                     if let Some(Screen::Loading { name, creator, .. }) = self.stack.last_mut() {
@@ -1543,6 +1650,13 @@ impl Shell {
 
     pub fn frame(&mut self, ui: &mut Ui, input: &Input, audio: &mut Audio) -> ShellEvents {
         let mut ev = ShellEvents { quit: false, focus_self: false, focus_game: None, keep_focus: false, signed_in: false, toggle_fullscreen: false, config_changed: false };
+        // PC Games set to On skips the Roblox sign-in; switching it back returns to the start screen
+        let standalone = crate::pcgames::only();
+        if standalone && !self.pc_only_active {
+            self.enter_pc_only(ui);
+        } else if !standalone && self.pc_only_active {
+            self.leave_pc_only(ui);
+        }
         self.poll(ui, audio, &mut ev);
         // debug: XBOX_PARTY=host or XBOX_PARTY=join:<address> once signed in
         if self.user.is_some() && self.party.is_none() && !self.debug_party_done {
@@ -1569,8 +1683,12 @@ impl Shell {
         }
         // the avatar editor's sliders take left / right again this frame if still focused
         ui.lock_x = false;
+        ui.lock_wheel = matches!(self.stack.last(), Some(Screen::AvatarEditor { .. }));
         // ConfirmPrompt is opened with hideCurrent, so the screen under it is not drawn
         let hide_current = matches!(self.overlay, Some(Overlay::Confirm { .. }));
+        V3_ON.store(self.cfg.ui("Version") >= "v3.0", std::sync::atomic::Ordering::Relaxed);
+        // v3.0 back labels name the tab you came from
+        V3_BACK.with(|b| *b.borrow_mut() = s::word(TABS[self.tab.min(TABS.len() - 1)]).to_uppercase());
         match self.stack.last() {
             _ if hide_current => {}
             Some(Screen::Engagement { .. }) => self.engagement(ui, input, audio, blocked),
@@ -1580,6 +1698,7 @@ impl Shell {
             Some(Screen::GameDetail { .. }) => self.game_detail(ui, input, audio, blocked),
             Some(Screen::Social { .. }) => self.social_screen(ui, input, audio, blocked),
             Some(Screen::Settings { .. }) => self.settings(ui, input, audio, blocked, &mut ev),
+            Some(Screen::Robux { .. }) => self.robux_screen(ui, audio, blocked),
             Some(Screen::Account { .. }) => self.account(ui, input, audio, blocked, &mut ev),
             Some(Screen::Overscan { .. }) => self.overscan_screen(ui, input, audio, blocked, &mut ev),
             Some(Screen::Search { .. }) => {
@@ -1597,12 +1716,16 @@ impl Shell {
             Some(Screen::Party { .. }) => self.party_screen(ui, input, audio, blocked),
             Some(Screen::Profiles { .. }) => self.profiles(ui, input, audio, blocked, &mut ev),
             Some(Screen::Help { .. }) => self.help(ui, input, audio, blocked),
+            Some(Screen::ManagePc { .. }) => self.manage_pc(ui, input, audio, blocked),
+            Some(Screen::EditPc(_)) => self.edit_pc(ui, input, audio, blocked),
+            Some(Screen::IconPicker(_)) => self.icon_picker(ui, input, audio, blocked),
             Some(Screen::Achievements { .. }) => self.achievements_screen(ui, input, audio, blocked),
             Some(Screen::AvatarEditor { .. }) => self.avatar_editor(ui, input, audio, blocked),
             Some(Screen::Loading { .. }) => self.loading_screen(ui, input, audio, &mut ev),
             Some(Screen::Profile { .. }) => self.profile_screen(ui, input, audio, blocked),
             None => {}
         }
+        draw_v3_hints(ui);
         let loading = self.stack.iter().any(|sc| matches!(sc, Screen::Loading { .. }));
         if loading != self.music_ducked {
             self.music_ducked = loading;
@@ -1973,9 +2096,27 @@ impl Shell {
             tab_rects.push(Rect::new(x, sa.y + TAB_Y, w, 36.0));
             x += w;
         }
+        // v3.0 (the scrapped 2023 Series X/S menu): icon pills instead of plain text
+        let v3 = self.cfg.ui("Version") >= "v3.0";
+        if v3 {
+            let mut px = sa.x;
+            for i in 0..tab_names.len() {
+                if !shown.contains(&i) {
+                    tab_rects[i] = Rect::new(px, sa.y + 64.0, 0.0, 52.0);
+                }
+            }
+            // laid out in display order, which is not the TABS order
+            for &i in &shown {
+                let name = &tab_names[i];
+                let w = 70.0 + ui.measure(&name.to_uppercase(), Font::Bold, 28.0) + 18.0;
+                tab_rects[i] = Rect::new(px + 20.0, sa.y + 74.0, w, 54.0);
+                px += w + 36.0;
+            }
+        }
         let mut tab_focused = None;
-        for (i, r) in tab_rects.iter().enumerate() {
-            if shown.contains(&i) && ui.selectable(id("tab", i as u64), *r) {
+        // registered in display order so Left/Right walk the tabs as they appear
+        for &i in &shown {
+            if ui.selectable(id("tab", i as u64), tab_rects[i]) {
                 tab_focused = Some(i);
             }
         }
@@ -1984,7 +2125,9 @@ impl Shell {
         }
         if let Some(i) = tab_focused {
             self.last_tab_focus = Some(id("tab", i as u64));
-            if i != self.tab {
+            // a mouse resting on a tab only highlights it; the tab opens on click
+            let hover_only = ui.hover_id == Some(id("tab", i as u64)) && !ui.pressed(id("tab", i as u64));
+            if i != self.tab && !hover_only {
                 self.tab = i;
                 self.tab_t0 = ui.time;
                 audio.play("ScreenChange", 1.0);
@@ -2022,6 +2165,10 @@ impl Shell {
             if !shown.contains(&i) {
                 continue;
             }
+            if v3 {
+                self.v3_pill(ui, i, name, *r, i == self.tab, tab_focused == Some(i));
+                continue;
+            }
             let col = if i == self.tab { WHITE } else { BLUE_TEXT };
             // TabDockItem:OnClick swaps to the smaller text while A is held
             let size = if tab_focused == Some(i) && a_down { MEDIUM } else { HEADER };
@@ -2033,13 +2180,19 @@ impl Shell {
         if let Some(i) = tab_focused {
             if !blocked && ui.pressed(id("tab", i as u64)) {
                 audio.play("ButtonPress", 1.0);
-                if let Some(f) = self.pane_focus.get(&i).copied() {
-                    ui.set_focus(f);
+                // a click only opens the tab; the pointer, not the focus, picks what comes next
+                if !input.clicked {
+                    if let Some(f) = self.pane_focus.get(&i).copied() {
+                        ui.set_focus(f);
+                    }
                 }
             }
         }
 
-        let pane = Rect::new(sa.x, sa.y + PANE_Y, sa.w, 0.786 * 1001.0);
+        if v3 {
+            self.v3_corner(ui, audio, blocked);
+        }
+        let pane = Rect::new(sa.x, sa.y + PANE_Y + if v3 { 30.0 } else { 0.0 }, sa.w, 0.786 * 1001.0);
         let old = self.fade(ui, self.tab_t0);
         match self.tab {
             0 => self.home_pane(ui, audio, pane, blocked),
@@ -2062,6 +2215,29 @@ impl Shell {
             3 => Some(if self.party.is_some() { "SHOW PARTY" } else { "START PARTY" }),
             _ => None,
         };
+        // the Avatar tab already uses Y for the editor
+        if v3 && self.tab != 1 {
+            // joins the bottom-centre pill with the other hints
+            hint(ui, &glyph('Y'), "SEARCH");
+            if !blocked && input.has(Btn::Y) {
+                let t0 = ui.time;
+                self.keyboard_party = false;
+                self.push(ui, Screen::Search { query: String::new(), t0, symbols: false, shift: false, closing: None });
+                audio.play("OverlayOpen", 1.0);
+            }
+        }
+        if self.tab == 0 && !v3 {
+            let xw = 83.0 + 8.0 + ui.measure(&s::word("SETTINGS"), Font::Regular, TITLE);
+            let standalone = crate::pcgames::only();
+            hint_at(ui, &glyph('Y'), &s::word(if standalone { "MANAGE GAMES" } else { "VIEW GAMER CARD" }), SAFE.x + SAFE.w - xw - 60.0);
+            if !blocked && input.has(Btn::Y) {
+                if standalone {
+                    self.open_manage_pc(ui, audio);
+                } else if let Some(uid) = self.user.as_ref().map(|u| u.id) {
+                    self.open_profile(ui, audio, uid);
+                }
+            }
+        }
         if let Some(text) = hint_x {
             hint(ui, &glyph('X'), &s::word(text));
             if !blocked && input.has(Btn::X) {
@@ -2093,7 +2269,8 @@ impl Shell {
         ui.rect(r, [0.0, 0.0, 0.0], 1.0);
         match g {
             Some(g) => {
-                let loaded = self.icons.get(&g.universe_id).map(|u| ui.image(&u.clone(), r, WHITE, 1.0)).unwrap_or(false);
+                // a wide Steam header is cropped to the square tile, not squeezed into it
+                let loaded = self.icons.get(&g.universe_id).cloned().map(|u| if u.contains("header.jpg") { ui.image_cover(&u, r, 1.0) } else { ui.image(&u, r, WHITE, 1.0) }).unwrap_or(false);
                 if !loaded {
                     ui.rect(r, GREY_BUTTON, 1.0);
                     let k = (r.w * 0.44).min(102.0);
@@ -2126,7 +2303,11 @@ impl Shell {
         match self.avatar.clone() {
             Some(a) if !a.is_empty() => {
                 // ImageRectSize crops the 352 thumbnail to the 450:300 aspect from the top
-                ui.image_uv(&a, pb, [0.0, 0.0, 1.0, 300.0 / 450.0], 1.0);
+                if crate::pcgames::only() {
+                    ui.image_cover(&a, pb, 1.0);
+                } else {
+                    ui.image_uv(&a, pb, [0.0, 0.0, 1.0, 300.0 / 450.0], 1.0);
+                }
             }
             Some(_) => {}
             None => self.loading(ui, pb.center()),
@@ -2144,7 +2325,17 @@ impl Shell {
 
         // FriendActivity: online friends, 446x114 cells with 26 spacing
         let fa = Rect::new(p.x, p.y + 343.0, 450.0, p.h - 343.0);
-        ui.label("FRIEND ACTIVITY", Font::Regular, SUBHEADER, Rect::new(fa.x, fa.y + 10.0, 450.0, 50.0), Align::Start, Align::Center, WHITE, 1.0);
+        ui.label(if crate::pcgames::only() { "LIBRARY" } else { "FRIEND ACTIVITY" }, Font::Regular, SUBHEADER, Rect::new(fa.x, fa.y + 10.0, 450.0, 50.0), Align::Start, Align::Center, WHITE, 1.0);
+        if crate::pcgames::only() {
+            let all = crate::pcgames::all();
+            let favs = crate::pcgames::favorites().len();
+            let steam = all.iter().filter(|g| crate::pcgames::source_of(g.universe_id).as_deref() == Some("Steam")).count();
+            let epic = all.iter().filter(|g| crate::pcgames::source_of(g.universe_id).as_deref() == Some("Epic Games")).count();
+            let who = self.user.as_ref().map(|u| u.display_name.clone()).unwrap_or_default();
+            for (k, line) in [format!("{} games", all.len()), format!("{steam} on Steam, {epic} on Epic"), format!("{favs} favorites"), if who.is_empty() { String::new() } else { format!("Steam: {who}") }].iter().enumerate() {
+                ui.label(line, Font::Light, DESCRIPTION, Rect::new(fa.x, fa.y + 70.0 + k as f32 * 46.0, 450.0, 40.0), Align::Start, Align::Center, if k == 0 { WHITE } else { LIGHT_GREY_TEXT }, 1.0);
+            }
+        } else {
         match self.online_friends() {
             None => self.loading(ui, Vec2::new(fa.x + 225.0, fa.y + 200.0)),
             Some(online) => {
@@ -2166,6 +2357,7 @@ impl Shell {
                 ui.pop_clip();
             }
         }
+        }
 
         // Sorts: FAVORITES, RECENTLY PLAYED and FEATURED side by side, each one 378 tile over two
         // 186s with a "..." button underneath that opens it as a carousel. Nothing scrolls.
@@ -2181,7 +2373,8 @@ impl Shell {
         let step = ((p.w - 486.0 - col_w) / 2.0).max(col_w + 20.0);
         let mut open = None;
         let mut more = None;
-        for (gi, (title, games)) in [("FAVORITES", &favs), ("RECENTLY PLAYED", &recent), ("FEATURED", &featured)].into_iter().enumerate() {
+        let third = if crate::pcgames::only() { "ALL GAMES" } else { "FEATURED" };
+        for (gi, (title, games)) in [("FAVORITES", &favs), ("RECENTLY PLAYED", &recent), (third, &featured)].into_iter().enumerate() {
             let x0 = p.x + 486.0 + gi as f32 * step;
             ui.label(title, Font::Regular, SUBHEADER, Rect::new(x0, p.y, col_w, 38.0), Align::Start, Align::Start, WHITE, 1.0);
             let rects = [Rect::new(x0, ty, col_w, col_w), Rect::new(x0, ty + col_w + 7.0, 186.0, 186.0), Rect::new(x0 + col_w - 186.0, ty + col_w + 7.0, 186.0, 186.0)];
@@ -2192,17 +2385,8 @@ impl Shell {
                     open = games.get(k).map(|g| (g.universe_id, g.place_id));
                 }
             }
-            let r = Rect::new(x0 + col_w - 100.0, ty + col_w + 7.0 + 186.0 + 14.0, 100.0, 40.0);
-            let sel = id("homemore", gi as u64);
-            let f = ui.selectable(sel, r);
-            ui.rect(r, if f { WHITE } else { GREY_BUTTON }, 1.0);
-            for d in 0..3 {
-                ui.rect(Rect::new(r.x + 30.0 + d as f32 * 17.0, r.y + 16.0, 8.0, 8.0), if f { TEXT_SELECTED } else { WHITE }, 1.0);
-            }
-            if f {
-                ui.selection_box(r, 4.0);
-            }
-            if !blocked && ui.pressed(sel) {
+            let r = Rect::new(x0 + col_w - 108.0, ty + col_w + 7.0 + 186.0 + 12.0, 108.0, 50.0);
+            if more_button(ui, id("homemore", gi as u64), r) && !blocked {
                 more = Some(gi);
             }
         }
@@ -2213,7 +2397,7 @@ impl Shell {
             let (title, games) = match k {
                 0 => ("Favorites", favs),
                 1 => ("Recently Played", recent),
-                _ => ("Featured", featured),
+                _ => (if crate::pcgames::only() { "All Games" } else { "Featured" }, featured),
             };
             self.open_carousel(ui, audio, title, "HOME", games);
         }
@@ -3096,6 +3280,102 @@ impl Shell {
 
     // >> games pane
 
+    /// v3.0 Games tab (measured from the recording): the focused game's title, rating, creator,
+    /// age and description sit over the rows, with its picture at the right. The rows scroll
+    /// underneath so the focused one always takes the first slot.
+    fn games_v3(&mut self, ui: &mut Ui, audio: &mut Audio, rows: Vec<(String, Vec<GameInfo>)>, blocked: bool) {
+        let x0 = SAFE.x + 4.0;
+        let (tile, gap, pitch_y) = (194.0, 20.0, 298.0);
+        let focused = ui.focus.and_then(|f| {
+            (0..rows.len()).find_map(|r| (0..rows[r].1.len().min(60)).find(|k| id("gamesrow", (r as u64) << 8 | *k as u64) == f).map(|k| (r, k)))
+        });
+        let (fr, fc) = focused.unwrap_or((0, 0));
+        let hero = rows.get(fr).and_then(|r| r.1.get(fc)).cloned();
+        if let Some(g) = &hero {
+            self.want_details(g.universe_id);
+        }
+        // hero
+        if let Some(g) = &hero {
+            let d = self.details.get(&g.universe_id).cloned();
+            if let Some(shot) = d.as_ref().and_then(|d| d.screenshots.first()).cloned() {
+                let pr = Rect::new(1197.0, 225.0, 596.0, 320.0);
+                ui.image_cover(&shot, pr, 0.55);
+            }
+            let title = ui.fit(&g.name, Font::Regular, 46.0, 1000.0);
+            ui.label(&title, Font::Regular, 46.0, Rect::new(x0, 272.0, 1000.0, 64.0), Align::Start, Align::Center, WHITE, 1.0);
+            // thumbs-up, segmented rating bar, thumbs-down
+            let (up, down) = d.as_ref().map(|d| (d.up_votes, d.down_votes)).unwrap_or((g.up_votes, g.down_votes));
+            let ratio = if up + down > 0 { up as f32 / (up + down) as f32 } else { 0.0 };
+            ui.image("rbxasset://glyphs/v3/thumbup.png", Rect::new(x0, 366.0, 30.0, 30.0), [0.2, 0.85, 0.45], 1.0);
+            let seg = 5usize;
+            for k in 0..seg {
+                let fill = (ratio * seg as f32 - k as f32).clamp(0.0, 1.0);
+                let r = Rect::new(x0 + 40.0 + k as f32 * 41.0, 374.0, 38.0, 16.0);
+                ui.rect(r, [0.8, 0.3, 0.3], if up + down > 0 { 0.9 } else { 0.25 });
+                if fill > 0.0 {
+                    ui.rect(Rect::new(r.x, r.y, r.w * fill, r.h), [0.1, 0.78, 0.4], 1.0);
+                }
+            }
+            ui.image("rbxasset://glyphs/v3/thumbdown.png", Rect::new(x0 + 40.0 + 5.0 * 41.0 + 8.0, 370.0, 30.0, 30.0), [0.85, 0.3, 0.35], 1.0);
+            let mut mx = x0 + 330.0;
+            ui.rect(Rect::new(mx, 381.0, 8.0, 8.0), WHITE, 1.0);
+            mx += 36.0;
+            if let Some(d) = &d {
+                if !d.pc {
+                    ui.image("rbxasset://textures/ui/Shell/Icons/RobloxIcon24.png", Rect::new(mx, 368.0, 24.0, 24.0), WHITE, 1.0);
+                    mx += 32.0;
+                }
+                let by = ui.fit(&d.creator, Font::Regular, 26.0, 360.0);
+                ui.label(&by, Font::Regular, 26.0, Rect::new(mx, 362.0, 360.0, 36.0), Align::Start, Align::Center, WHITE, 1.0);
+                mx += ui.measure(&by, Font::Regular, 26.0) + 28.0;
+                if let Some(age) = &d.age_rating {
+                    ui.rect(Rect::new(mx, 381.0, 8.0, 8.0), WHITE, 1.0);
+                    ui.label(age, Font::Regular, 26.0, Rect::new(mx + 24.0, 362.0, 200.0, 36.0), Align::Start, Align::Center, WHITE, 1.0);
+                }
+                ui.paragraph(&d.description, Font::Light, 24.0, Rect::new(x0, 404.0, 920.0, 64.0), [0.86, 0.88, 0.9], 1.0, 2);
+            }
+        }
+        // rows, the focused one in the first slot
+        let target = fr as f32 * pitch_y;
+        self.games_scroll += (target - self.games_scroll) * 0.2;
+        ui.push_clip(Rect::new(0.0, 540.0, 1920.0, 540.0));
+        let mut open = None;
+        for (ri, (title, games)) in rows.iter().enumerate() {
+            let y = 618.0 + ri as f32 * pitch_y - self.games_scroll;
+            if y < 520.0 - pitch_y || y > 1100.0 {
+                continue;
+            }
+            ui.label(title, Font::Regular, 28.0, Rect::new(x0 + 2.0, y - 52.0, 900.0, 40.0), Align::Start, Align::Center, WHITE, 1.0);
+            let n = games.len().min(60);
+            let scroll = self.games_row_scroll.entry(ri).or_insert(0.0);
+            if ri == fr {
+                let left = fc as f32 * (tile + gap);
+                let visible = 1920.0 - x0 - tile - 60.0;
+                let t = if left - *scroll > visible { left - visible } else if left < *scroll { left } else { *scroll };
+                *scroll += (t - *scroll) * 0.25;
+            }
+            let sx = *scroll;
+            for (k, g) in games.iter().take(n).enumerate() {
+                let r = Rect::new(x0 + k as f32 * (tile + gap) - sx, y, tile, tile);
+                if r.x > 1960.0 || r.x + r.w < -40.0 {
+                    continue;
+                }
+                let sel = id("gamesrow", (ri as u64) << 8 | k as u64);
+                self.game_tile(ui, sel, r, Some(g));
+                if !blocked && ui.pressed(sel) {
+                    open = Some((g.universe_id, g.place_id));
+                }
+            }
+        }
+        ui.pop_clip();
+        let want: Vec<u64> = rows.iter().flat_map(|r| r.1.iter().take(60).map(|g| g.universe_id)).collect();
+        self.want_icons(want);
+        if let Some((u, pl)) = open {
+            audio.play("ButtonPress", 1.0);
+            self.open_game(ui, audio, u, pl);
+        }
+    }
+
     fn games_pane(&mut self, ui: &mut Ui, audio: &mut Audio, p: Rect, blocked: bool) {
         let Some(sorts) = self.sorts.clone() else {
             self.loading(ui, p.center());
@@ -3109,6 +3389,10 @@ impl Shell {
         }
         for s in &sorts {
             rows.push((s.title.to_uppercase(), s.games.clone()));
+        }
+        if self.cfg.ui("Version") >= "v3.0" {
+            self.games_v3(ui, audio, rows, blocked);
+            return;
         }
         let row_h = 300.0;
         let tile = 232.0;
@@ -3222,7 +3506,9 @@ impl Shell {
             }
             let sel = id("frrow", f.id);
             let fo = ui.selectable(sel, r);
-            ui.rect(r, if fo { ED_BLUE } else { GREY_BUTTON }, if fo { 1.0 } else { 0.85 });
+            // v3.0 rows are translucent gray; the focus is the outline alone
+            let v3 = self.cfg.ui("Version") >= "v3.0";
+            ui.rect(r, if fo && !v3 { ED_BLUE } else { GREY_BUTTON }, if fo && !v3 { 1.0 } else if v3 { 0.55 } else { 0.85 });
             let av = Rect::new(r.x + 10.0, r.y + 10.0, 100.0, 98.0);
             ui.rect(av, CHARACTER_BG, 1.0);
             if let Some(h) = self.headshots.get(&f.id).cloned() {
@@ -3249,7 +3535,7 @@ impl Shell {
         }
         // the focused friend's avatar
         let show = focused.and_then(|i| list.get(i)).or(list.first()).map(|f| f.id);
-        if let Some(uid) = show {
+        if let (Some(uid), false) = (show, self.cfg.ui("Version") >= "v3.0") {
             let at = Rect::new(1515.0 - 280.0, 610.0 - 280.0, 560.0, 560.0);
             match self.friend_renders.get(&uid).cloned() {
                 Some(url) if !url.is_empty() => {
@@ -3477,7 +3763,12 @@ impl Shell {
         let icon = Rect::new(x, cy + (ch - 566.0) / 2.0, 566.0, 566.0);
         ui.rect(icon, [0.0; 3], 1.0);
         if let Some(u) = self.icons.get(&universe).cloned() {
-            ui.image(&u, icon, WHITE, 1.0);
+            // a wide store header is cropped to the square instead of squeezed into it
+            if u.contains("header.jpg") {
+                ui.image_cover(&u, icon, 1.0);
+            } else {
+                ui.image(&u, icon, WHITE, 1.0);
+            }
         }
         x += 566.0 + 38.0;
         // RatingDescriptionContainer 394
@@ -3496,10 +3787,11 @@ impl Shell {
         let up_btn = Rect::new(bar.x - 66.0 - 12.0, bar.y + 8.0 - 33.0, 66.0, 66.0);
         let down_btn = Rect::new(bar.x + bar.w + 12.0, up_btn.y, 66.0, 66.0);
         let (up_sel, down_sel) = (id("detail", 5), id("detail", 6));
-        let uf = ui.selectable(up_sel, up_btn);
-        let df = ui.selectable(down_sel, down_btn);
-        let up_img = if d.user_vote == Some(true) { "rbxasset://textures/ui/Shell/Icons/ThumbsUpFilled@1080.png" } else { "rbxasset://textures/ui/Shell/Icons/ThumbsUp@1080.png" };
-        let down_img = if d.user_vote == Some(false) { "rbxasset://textures/ui/Shell/Icons/ThumbsDownFilled@1080.png" } else { "rbxasset://textures/ui/Shell/Icons/ThumbsDown@1080.png" };
+        // PC games have Steam's review score, not a vote of your own
+        let uf = !d.pc && ui.selectable(up_sel, up_btn);
+        let df = !d.pc && ui.selectable(down_sel, down_btn);
+        let up_img = if d.user_vote == Some(true) { "rbxasset://textures/ui/Shell/Icons/ThumbsUpFilled@1080.png" } else if V3_ON.load(std::sync::atomic::Ordering::Relaxed) { "rbxasset://glyphs/v3/thumbup.png" } else { "rbxasset://textures/ui/Shell/Icons/ThumbsUp@1080.png" };
+        let down_img = if d.user_vote == Some(false) { "rbxasset://textures/ui/Shell/Icons/ThumbsDownFilled@1080.png" } else if V3_ON.load(std::sync::atomic::Ordering::Relaxed) { "rbxasset://glyphs/v3/thumbdown.png" } else { "rbxasset://textures/ui/Shell/Icons/ThumbsDown@1080.png" };
         ui.image(up_img, Rect::new(up_btn.x + 9.0, up_btn.y + 9.0, 48.0, 48.0), WHITE, 1.0);
         ui.image(down_img, Rect::new(down_btn.x + 9.0, down_btn.y + 9.0, 48.0, 48.0), WHITE, 1.0);
         if uf {
@@ -3509,7 +3801,10 @@ impl Shell {
             ui.selection_box(down_btn, 0.0);
         }
         let text_y = vy + 114.0 - 20.0;
-        let (rating, rcol) = if no_vote {
+        let (rating, rcol) = if d.pc {
+            let col = if no_vote { GREY_TEXT } else if d.up_votes * 10 >= (d.up_votes + d.down_votes) * 7 { GREEN_TEXT } else if d.up_votes * 2 >= d.up_votes + d.down_votes { [0.95, 0.65, 0.2] } else { RED_TEXT };
+            (if d.rating_text.is_empty() { "No reviews" } else { d.rating_text.as_str() }, col)
+        } else if no_vote {
             ("First to rate!", GREY_TEXT)
         } else {
             match d.user_vote {
@@ -3518,17 +3813,45 @@ impl Shell {
                 None => ("", GREY_TEXT),
             }
         };
-        ui.label(rating, Font::Bold, SUBHEADER, Rect::new(bar.x + bar.w * 0.5 - 150.0, text_y, 300.0, 0.0), Align::Center, Align::Center, rcol, 1.0);
+        // Steam's labels ("Overwhelmingly Positive (97%)") are too long to sit between the two
+        // vote counts, so PC games get the label on a line of its own below them
+        let below = if d.pc { 40.0 } else { 0.0 };
+        let (rw, rx) = if d.pc { (362.0, x) } else { (330.0, bar.x + bar.w * 0.5 - 165.0) };
+        let rating = ui.fit(rating, Font::Bold, SUBHEADER, rw);
+        ui.label(&rating, Font::Bold, SUBHEADER, Rect::new(rx, text_y + below, rw, 0.0), Align::Center, Align::Center, rcol, 1.0);
         if !no_vote {
             ui.label(&fmt_short(d.up_votes), Font::Regular, SUBHEADER, Rect::new(x + 43.0 - 100.0, text_y, 200.0, 0.0), Align::Center, Align::Center, GREEN_TEXT, 1.0);
             ui.label(&fmt_short(d.down_votes), Font::Regular, SUBHEADER, Rect::new(x + 336.0 - 100.0, text_y, 200.0, 0.0), Align::Center, Align::Center, RED_TEXT, 1.0);
         }
-        let lb = vy + 114.0;
+        let lb = vy + 114.0 + below;
         ui.rect(Rect::new(x, lb, 362.0, 2.0), LINE_BREAK, 1.0);
         ui.paragraph(&d.description, Font::Light, SMALL_TITLE, Rect::new(x, lb + 22.0, 380.0, 430.0), WHITE, 1.0, 16);
         x += 394.0 + 32.0;
         ui.rect(Rect::new(x, cy + 33.0, 2.0, 566.0), LINE_BREAK, 1.0);
         x += 2.0 + 52.0;
+        // Steam achievements: a column of their own, so nothing runs off the description
+        if d.pc && d.ach_total > 0 {
+            ui.label("ACHIEVEMENTS", Font::Regular, SUBHEADER, Rect::new(x, cy, 394.0, 33.0), Align::Start, Align::Center, WHITE, 1.0);
+            ui.label(&format!("{} of {} unlocked", d.ach_done, d.ach_total), Font::Light, SMALL_TITLE, Rect::new(x, cy + 40.0, 394.0, 30.0), Align::Start, Align::Center, LIGHT_GREY_TEXT, 1.0);
+            let pb = Rect::new(x, cy + 78.0, 362.0, 10.0);
+            ui.rect(pb, GREY_TEXT, 1.0);
+            ui.rect(Rect::new(pb.x, pb.y, pb.w * d.ach_done as f32 / d.ach_total as f32, pb.h), GREEN_TEXT, 1.0);
+            let rows = d.achievements.len().min(7);
+            for (k, (done, name, desc)) in d.achievements.iter().take(rows).enumerate() {
+                let ry = cy + 108.0 + k as f32 * 66.0;
+                ui.rect(Rect::new(x, ry + 6.0, 12.0, 48.0), if *done { GREEN_TEXT } else { GREY_TEXT }, 1.0);
+                let n = ui.fit(name, Font::Regular, SMALL_TITLE, 330.0);
+                ui.label(&n, Font::Regular, SMALL_TITLE, Rect::new(x + 26.0, ry, 340.0, 28.0), Align::Start, Align::Center, if *done { WHITE } else { LIGHT_GREY_TEXT }, 1.0);
+                let dsc = ui.fit(desc, Font::Light, 20.0, 330.0);
+                ui.label(&dsc, Font::Light, 20.0, Rect::new(x + 26.0, ry + 30.0, 340.0, 26.0), Align::Start, Align::Center, LIGHT_GREY_TEXT, 1.0);
+            }
+            if d.achievements.len() > rows {
+                ui.label(&format!("and {} more", d.achievements.len() - rows), Font::Light, 20.0, Rect::new(x + 26.0, cy + 108.0 + rows as f32 * 66.0, 340.0, 26.0), Align::Start, Align::Center, GREY_TEXT, 1.0);
+            }
+            x += 394.0 + 32.0;
+            ui.rect(Rect::new(x, cy + 33.0, 2.0, 566.0), LINE_BREAK, 1.0);
+            x += 2.0 + 52.0;
+        }
         // ThumbsContainer 630
         let thumbs_x = x;
         ui.label("GAME IMAGES", Font::Regular, SUBHEADER, Rect::new(x, cy, 630.0, 33.0), Align::Start, Align::Center, WHITE, 1.0);
@@ -3552,9 +3875,14 @@ impl Shell {
         let details_x = x;
         ui.label("MORE DETAILS", Font::Regular, SUBHEADER, Rect::new(x, cy, 386.0, 33.0), Align::Start, Align::Center, WHITE, 1.0);
         let mut y = cy + 33.0 + 48.0;
-        for (k, v) in [("Last Updated", d.updated.clone()), ("Creation Date", d.created.clone()), ("Max Players", d.max_players.to_string()), ("Created By", d.creator.clone())] {
+        let rows: Vec<(String, String)> = if d.more.is_empty() {
+            vec![("Last Updated".into(), d.updated.clone()), ("Creation Date".into(), d.created.clone()), ("Max Players".into(), d.max_players.to_string()), ("Created By".into(), d.creator.clone())]
+        } else {
+            d.more.clone()
+        };
+        for (k, v) in rows.iter().map(|(k, v)| (k.as_str(), v.clone())) {
             ui.label(k, Font::Regular, SMALL_TITLE, Rect::new(x, y - 12.0, 386.0, 24.0), Align::Start, Align::Center, WHITE, 1.0);
-            if k == "Created By" {
+            if k == "Created By" && !d.pc {
                 let v = ui.fit(&v, Font::Light, TITLE, 330.0);
                 ui.image("rbxasset://textures/ui/Shell/Icons/RobloxIcon32.png", Rect::new(x, y + 17.0, 32.0, 32.0), WHITE, 1.0);
                 ui.label(&v, Font::Light, TITLE, Rect::new(x + 40.0, y + 12.0, 346.0, 42.0), Align::Start, Align::Center, WHITE, 1.0);
@@ -3566,11 +3894,13 @@ impl Shell {
         }
         let rep = Rect::new(x, cy + 33.0 + 566.0 - 2.0 - 95.0, 91.0, 91.0);
         let rep_sel = id("detail", 4);
-        let rf = ui.selectable(rep_sel, rep);
-        ui.rect(rep, if rf { GREY_SELECTED } else { GREY_BUTTON }, 1.0);
-        ui.image("rbxasset://textures/ui/Shell/Icons/ReportIcon@1080.png", Rect::new(rep.x + 19.5, rep.y + 24.0, 52.0, 43.0), WHITE, 1.0);
-        ui.label("Report Game", Font::Light, TITLE, Rect::new(rep.x + rep.w + 16.0, rep.y, 300.0, rep.h), Align::Start, Align::Center, WHITE, 1.0);
-        ui.rect(Rect::new(x + 107.0, cy + 33.0 + 566.0 - 2.0, 279.0, 2.0), LINE_BREAK, 1.0);
+        let rf = !d.pc && ui.selectable(rep_sel, rep);
+        if !d.pc {
+            ui.rect(rep, if rf { GREY_SELECTED } else { GREY_BUTTON }, 1.0);
+            ui.image("rbxasset://textures/ui/Shell/Icons/ReportIcon@1080.png", Rect::new(rep.x + 19.5, rep.y + 24.0, 52.0, 43.0), WHITE, 1.0);
+            ui.label("Report Game", Font::Light, TITLE, Rect::new(rep.x + rep.w + 16.0, rep.y, 300.0, rep.h), Align::Start, Align::Center, WHITE, 1.0);
+            ui.rect(Rect::new(x + 107.0, cy + 33.0 + 566.0 - 2.0, 279.0, 2.0), LINE_BREAK, 1.0);
+        }
         if rf {
             ui.selection_box(rep, 7.0);
         }
@@ -3592,7 +3922,7 @@ impl Shell {
         // Play / Favorite at the bottom
         let play = Rect::new(sa.x, sa.y + 1001.0 - 77.0, 228.0, 72.0);
         // Utility.ResizeButtonWithText: the button grows to fit "FAVORITED" plus the star
-        let fav_w = if d.is_favorited { (16.0 + 32.0 + 12.0 + ui.measure("FAVORITED", Font::Regular, BUTTON) + 13.0 * 2.0).max(228.0) } else { 228.0 };
+        let fav_w = if d.is_favorited { (16.0 + 32.0 + 12.0 + ui.measure(&s::word("FAVORITED"), Font::Regular, BUTTON) + 13.0 * 2.0).max(228.0) } else { 228.0 };
         let fav = Rect::new(sa.x + 238.0, sa.y + 1001.0 - 77.0, fav_w, 72.0);
         let (play_sel, fav_sel) = (id("detail", 1), id("detail", 2));
         if !ui.focus_valid() {
@@ -3600,15 +3930,21 @@ impl Shell {
         }
         let pf = ui.selectable(play_sel, play);
         ui.nine_slice(BUTTON_IMG, play, [8.0, 8.0, 24.0, 24.0], if pf { GREEN_SELECTED } else { GREEN_BUTTON }, 1.0);
-        ui.label("PLAY", Font::Regular, BUTTON, play, Align::Center, Align::Center, if pf { TEXT_SELECTED } else { WHITE }, 1.0);
+        ui.label(&s::word("PLAY"), Font::Regular, BUTTON, play, Align::Center, Align::Center, if pf { TEXT_SELECTED } else { WHITE }, 1.0);
         let ff = ui.selectable(fav_sel, fav);
         ui.nine_slice(BUTTON_IMG, fav, [8.0, 8.0, 24.0, 24.0], if ff { GREY_SELECTED } else { GREY_BUTTON }, 1.0);
         let tc = if ff { TEXT_SELECTED } else { WHITE };
         if d.is_favorited {
             ui.image("rbxasset://textures/ui/Shell/Icons/FavoriteStar@1080.png", Rect::new(fav.x + 16.0, fav.y + 20.5, 32.0, 31.0), WHITE, 1.0);
-            ui.label("FAVORITED", Font::Regular, BUTTON, Rect::new(fav.x + 60.0, fav.y, fav.w - 60.0 - 13.0, fav.h), Align::Center, Align::Center, tc, 1.0);
+            ui.label(&s::word("FAVORITED"), Font::Regular, BUTTON, Rect::new(fav.x + 60.0, fav.y, fav.w - 60.0 - 13.0, fav.h), Align::Center, Align::Center, tc, 1.0);
         } else {
-            ui.label("FAVORITE", Font::Regular, BUTTON, fav, Align::Center, Align::Center, tc, 1.0);
+            ui.label(&s::word("FAVORITE"), Font::Regular, BUTTON, fav, Align::Center, Align::Center, tc, 1.0);
+        }
+        if pf {
+            ui.selection_box(play, 4.0);
+        }
+        if ff {
+            ui.selection_box(fav, 4.0);
         }
         self.end_fade(ui, old);
         if let Some(Screen::GameDetail { scroll: sc, target: tg, .. }) = self.stack.last_mut() {
@@ -3623,16 +3959,7 @@ impl Shell {
             self.launch(ui, JoinTarget::Place(d.place_id), d.name.clone(), d.creator.clone(), Some(d.place_id));
         } else if ui.pressed(fav_sel) {
             audio.play("ButtonPress", 1.0);
-            if let Some(sess) = self.session.clone() {
-                let v = !d.is_favorited;
-                if let Some(dd) = self.details.get_mut(&universe) {
-                    dd.is_favorited = v;
-                }
-                spawn(&self.tx, move || {
-                    let ok = sess.set_favorite(universe, v).is_ok();
-                    Msg::Favorited(universe, v, ok)
-                });
-            }
+            self.toggle_favorite(universe);
         } else if ui.pressed(up_sel) || ui.pressed(down_sel) {
             audio.play("ButtonPress", 1.0);
             let want = ui.pressed(up_sel);
@@ -3672,16 +3999,22 @@ impl Shell {
         let sa = SAFE;
         let old = self.fade(ui, t0);
         back_and_title(ui, "Settings");
-        // four 394x612 tiles 40px apart at y=238
-        let tiles = [
+        // four 394x612 tiles 40px apart at y=238 (a fifth, "Add PC Game", when PC games are on)
+        let pc_on = crate::pcgames::enabled();
+        let all_tiles = [
             ("Account", "rbxasset://textures/ui/Shell/Icons/AccountIcon.png", Vec2::new(256.0, 256.0)),
             ("Switch Profile", "rbxasset://textures/ui/Shell/Icons/ProfileIcon.png", Vec2::new(224.0, 255.0)),
             ("Overscan", "rbxasset://textures/ui/Shell/Icons/TVIcon.png", Vec2::new(256.0, 181.0)),
             ("Help", "rbxasset://textures/ui/Shell/Icons/HelpIcon.png", Vec2::new(256.0, 256.0)),
+            ("Manage PC Games", "rbxasset://textures/ui/Shell/Icons/GamePlusIcon.png", Vec2::new(200.0, 200.0)),
         ];
+        // standalone mode has no Roblox account to manage
+        let kinds: Vec<usize> = if crate::pcgames::only() { vec![4, 2, 3] } else if pc_on { vec![0, 1, 2, 3, 4] } else { vec![0, 1, 2, 3] };
+        let tiles: Vec<_> = kinds.iter().map(|k| all_tiles[*k]).collect();
+        let tile_w = if kinds.len() == 5 { 310.0 } else { 394.0 };
         let mut chosen = None;
         for (i, (label, icon, isz)) in tiles.iter().enumerate() {
-            let r = Rect::new(sa.x + i as f32 * (394.0 + 40.0), sa.y + 238.0, 394.0, 612.0);
+            let r = Rect::new(sa.x + i as f32 * (tile_w + 40.0), sa.y + 238.0, tile_w, 612.0);
             let sel = id("settings", i as u64);
             let f = ui.selectable(sel, r);
             ui.rect(r, WHITE, if f { TEXTBOX_SELECTED_ALPHA } else { TEXTBOX_DEFAULT_ALPHA });
@@ -3691,7 +4024,7 @@ impl Shell {
                 ui.selection_box(r, 7.0);
             }
             if !blocked && ui.pressed(sel) {
-                chosen = Some(i);
+                chosen = Some(kinds[i]);
             }
         }
         if !ui.focus_valid() {
@@ -3737,6 +4070,7 @@ impl Shell {
                     self.push(ui, Screen::Overscan { edges, shown: edges, last: -1.0 });
                     audio.play("ScreenChange", 1.0);
                 }
+                4 => self.open_manage_pc(ui, audio),
                 1 => {
                     let t0 = ui.time;
                     self.want_account_headshots();
@@ -4070,10 +4404,107 @@ impl Shell {
         }
     }
 
+    /// One v3.0 tab, measured from the reference recording: the open tab is a dark gray pill; the
+    /// focused one gets a 3px white ring 9px outside it, with a brighter gradient travelling round.
+    fn v3_pill(&self, ui: &mut Ui, i: usize, name: &str, r: Rect, selected: bool, focused: bool) {
+        // the recording: the ring is in within ~2 frames at 15 fps, the gray fill takes ~4
+        let (ring_a, fill_a) = v3_anim(i as u64, focused, selected || focused, ui.time);
+        if fill_a > 0.01 {
+            ui.pill(r, [0.23, 0.24, 0.26], fill_a);
+        }
+        if ring_a > 0.01 {
+            let ring = Rect::new(r.x - 9.0, r.y - 9.0, r.w + 18.0, r.h + 18.0);
+            v3_ring(ui, ring, ring_a);
+        }
+        let col = if selected || focused { WHITE } else { [0.741, 0.745, 0.745] };
+        let ic = Rect::new(r.x + 20.0, r.y + (r.h - 36.0) * 0.5, 36.0, 36.0);
+        let img = match i {
+            0 => "rbxasset://glyphs/v3/home.png",
+            1 => "rbxasset://glyphs/v3/person.png",
+            2 => "rbxasset://glyphs/v3/play.png",
+            3 => "rbxasset://glyphs/v3/friends.png",
+            _ => "rbxasset://textures/ui/Shell/Icons/ROBUXIconOutlined@1080.png",
+        };
+        ui.image(img, ic, col, 1.0);
+        ui.label(&name.to_uppercase(), Font::Bold, 28.0, Rect::new(r.x + 70.0, r.y, r.w - 70.0, r.h), Align::Start, Align::Center, col, 1.0);
+    }
+
+    /// v3.0 top-right cluster: search, Robux, settings and the account age label.
+    /// v3.0 top-right cluster: search, Robux and settings are focusable, each with a ring and a
+    /// small caps label under it (centres at y 170 in the recording).
+    fn v3_corner(&mut self, ui: &mut Ui, audio: &mut Audio, blocked: bool) {
+        let cy = 170.0;
+        let pc = crate::pcgames::only();
+        let items: Vec<(usize, f32, &str)> = if pc { vec![(0, 1691.0, "SEARCH"), (2, 1776.0, "SETTINGS")] } else { vec![(0, 1605.0, "SEARCH"), (1, 1691.0, "ROBUX"), (2, 1776.0, "SETTINGS")] };
+        let mut chosen = None;
+        for (k, cx, label) in &items {
+            let r = Rect::new(cx - 43.0, cy - 27.0, 86.0, 54.0);
+            let sel = id("corner", *k as u64);
+            let f = ui.selectable(sel, r);
+            if f {
+                ui.pill(r, [0.23, 0.24, 0.26], 1.0);
+                let (ring_a, _) = v3_anim(100 + *k as u64, true, true, ui.time);
+                v3_ring(ui, Rect::new(r.x - 9.0, r.y - 9.0, r.w + 18.0, r.h + 18.0), ring_a);
+                ui.label(label, Font::Regular, 24.0, Rect::new(cx - 100.0, cy + 46.0, 200.0, 32.0), Align::Center, Align::Center, WHITE, 1.0);
+            }
+            let ic = Rect::new(cx - 21.0, cy - 21.0, 42.0, 42.0);
+            match k {
+                0 => ui.image("rbxasset://glyphs/v3/search.png", ic, WHITE, 1.0),
+                1 => ui.image("rbxasset://textures/ui/Shell/Icons/ROBUXIconOutlined@1080.png", ic, WHITE, 1.0),
+                _ => ui.image("rbxasset://textures/ui/Settings/MenuBarIcons/GameSettingsTab@2x.png", ic, WHITE, 1.0),
+            };
+            if !blocked && ui.pressed(sel) {
+                chosen = Some(*k);
+            }
+        }
+        if let Some(k) = chosen {
+            let t0 = ui.time;
+            audio.play("ButtonPress", 1.0);
+            match k {
+                0 => {
+                    self.keyboard_party = false;
+                    self.push(ui, Screen::Search { query: String::new(), t0, symbols: false, shift: false, closing: None });
+                    audio.play("OverlayOpen", 1.0);
+                }
+                1 => {
+                    self.push(ui, Screen::Robux { t0 });
+                    audio.play("ScreenChange", 1.0);
+                }
+                _ => {
+                    self.push(ui, Screen::Settings { t0 });
+                    audio.play("ScreenChange", 1.0);
+                }
+            }
+        }
+    }
+
+    fn robux_screen(&mut self, ui: &mut Ui, audio: &mut Audio, blocked: bool) {
+        let Some(Screen::Robux { t0 }) = self.stack.last() else { return };
+        let t0 = *t0;
+        let sa = SAFE;
+        let old = self.fade(ui, t0);
+        back_and_title(ui, "Robux");
+        let pane = Rect::new(sa.x, sa.y + 170.0, sa.w, 0.786 * 1001.0);
+        self.store_pane(ui, audio, pane, blocked);
+        if !ui.focus_valid() {
+            ui.set_focus(id("robux", 0));
+        }
+        self.end_fade(ui, old);
+    }
+
+
     /// Help: controller diagram and the keyboard/mouse equivalents.
     /// Tabs shown for the configured version (Tabs Change.lua: Beta hides Avatar, Enrolled hides the store).
     fn visible_tabs(&self) -> Vec<usize> {
         let v = self.cfg.ui("Version");
+        if crate::pcgames::only() {
+            // no avatar, friends or Robux without a Roblox account
+            return vec![0, 2];
+        }
+        if v >= "v3.0" {
+            // the recording: Home, Games, Avatar, Friends
+            return vec![0, 2, 1, 3];
+        }
         (0..TABS.len()).filter(|&i| !(i == 1 && v < "v1.0") && !(i == 4 && v >= "v3.0")).collect()
     }
 
@@ -4272,6 +4703,7 @@ impl Shell {
         let Some(Screen::Loading { name, creator, thumb, icon, t0, error, pids, window, stop, .. }) = self.stack.last() else { return };
         let (name, creator, thumb, icon, t0, error, pids, window, stop) = (name.clone(), creator.clone(), thumb.clone(), icon.clone(), *t0, error.clone(), pids.clone(), *window, stop.clone());
         let style = self.cfg.ui("Loading Screen").to_string();
+        let pc = self.playing.map(|(p, _)| crate::pcgames::is_pc(p)).unwrap_or(false);
         let now = ui.time;
         let full = Rect::new(-ui.offset.x / ui.scale, -ui.offset.y / ui.scale, ui.screen.x / ui.scale, ui.screen.y / ui.scale);
         let (right, bottom) = (full.x + full.w, full.y + full.h);
@@ -4281,10 +4713,22 @@ impl Shell {
             // black "waiting" screen; press anything 3 times in a row to leave
             ui.alpha = ((now - w) / 0.4).clamp(0.0, 1.0);
             ui.rect(full, [0.0; 3], 1.0);
-            ui.label("Waiting for Roblox to close", Font::Light, TITLE, Rect::new(full.x, 500.0, full.w, 50.0), Align::Center, Align::Center, WHITE, 1.0);
-            ui.label("Press any button 3 times in a row to go home", Font::Regular, SMALL_TITLE, Rect::new(full.x, 560.0, full.w, 30.0), Align::Center, Align::Center, GREY_TEXT, 1.0);
+            if pc {
+                let t = ui.fit(&format!("{name} is running"), Font::Light, TITLE, full.w - 200.0);
+                ui.label(&t, Font::Light, TITLE, Rect::new(full.x, 500.0, full.w, 50.0), Align::Center, Align::Center, WHITE, 1.0);
+                ui.label("Press B to go back to the menu", Font::Regular, SMALL_TITLE, Rect::new(full.x, 560.0, full.w, 30.0), Align::Center, Align::Center, GREY_TEXT, 1.0);
+                ui.click_zone(full, Btn::B);
+                ui.alpha = 1.0;
+                if input.has(Btn::B) {
+                    audio.play("ButtonPress", 1.0);
+                    go_home = true;
+                }
+            } else {
+                ui.label("Waiting for Roblox to close", Font::Light, TITLE, Rect::new(full.x, 500.0, full.w, 50.0), Align::Center, Align::Center, WHITE, 1.0);
+                ui.label("Press any button 3 times in a row to go home", Font::Regular, SMALL_TITLE, Rect::new(full.x, 560.0, full.w, 30.0), Align::Center, Align::Center, GREY_TEXT, 1.0);
+            }
             ui.alpha = 1.0;
-            if input.any_activity || !input.pressed.is_empty() {
+            if !pc && (input.any_activity || !input.pressed.is_empty()) {
                 if let Some(Screen::Loading { presses, .. }) = self.stack.last_mut() {
                     presses.retain(|t| now - *t < 1.5);
                     presses.push(now);
@@ -4354,6 +4798,13 @@ impl Shell {
         if go_home {
             stop.store(true, Ordering::Relaxed);
             self.pop(ui);
+            if pc {
+                // back means the main menu, not the game page that started it
+                self.playing = None;
+                while self.stack.len() > 1 {
+                    self.pop(ui);
+                }
+            }
             ev.focus_self = true;
             ev.keep_focus = false;
         }
@@ -4388,7 +4839,16 @@ impl Shell {
             return;
         }
         let full = Rect::new(-ui.offset.x / ui.scale, -ui.offset.y / ui.scale, ui.screen.x / ui.scale, ui.screen.y / ui.scale);
-        ui.rect(full, [0.0; 3], 0.55 * k);
+        if V3_ON.load(std::sync::atomic::Ordering::Relaxed) && !self.keyboard_party {
+            // v3.0 search is its own dark page: back label, title, then the keyboard panel
+            ui.rect(full, [0.0, 0.0, 0.0], 0.97 * k);
+            back_and_title(ui, "Search");
+            if q.is_empty() {
+                ui.label("No games found.", Font::Light, 40.0, Rect::new(460.0, 330.0, 1000.0, 60.0), Align::Center, Align::Center, [0.5, 0.52, 0.55], k);
+            }
+        } else {
+            ui.rect(full, [0.0; 3], 0.55 * k);
+        }
         let ph = 560.0;
         let panel = Rect::new(full.x, full.y + full.h - ph * k, full.w, ph);
         ui.rect(panel, [31.0 / 255.0, 31.0 / 255.0, 31.0 / 255.0], 1.0);
@@ -4504,7 +4964,10 @@ impl Shell {
         if submit && !query.trim().is_empty() {
             audio.play("ButtonPress", 1.0);
             let qq = query.trim().to_string();
-            if let Some(sess) = self.session.clone() {
+            if crate::pcgames::only() {
+                let q2 = qq.clone();
+                spawn(&self.tx, move || Msg::Search(q2.clone(), Ok(crate::pcgames::search(&q2))));
+            } else if let Some(sess) = self.session.clone() {
                 let q2 = qq.clone();
                 spawn(&self.tx, move || {
                     let r = sess.search(&q2).map_err(|e| e.to_string());
@@ -4696,6 +5159,7 @@ impl Shell {
         let bw = ui.measure(&s::word(&back), Font::Regular, BUTTON);
         ui.image("rbxasset://textures/ui/Shell/Icons/BackIcon@1080.png", Rect::new(sa.x, sa.y, 48.0, 48.0), WHITE, 1.0);
         ui.label(&s::word(&back), Font::Regular, BUTTON, Rect::new(sa.x + 56.0, sa.y, bw, 48.0), Align::Start, Align::Center, WHITE, 1.0);
+        ui.click_zone(Rect::new(sa.x, sa.y, 56.0 + bw, 48.0), Btn::B);
         let t = ui.fit(&title.to_uppercase(), Font::Light, HEADER, sa.w - 40.0);
         ui.label(&t, Font::Light, HEADER, Rect::new(sa.x + 16.0, sa.y + 122.0, sa.w, 35.0), Align::Start, Align::Center, WHITE, 1.0);
         hint(ui, &glyph('X'), "SEARCH");
@@ -4788,14 +5252,20 @@ impl Shell {
                 let play_sel = id("car_play", 0);
                 let fav_sel = id("car_fav", 0);
                 let pr = Rect::new(100.0, 956.0, 228.0, 70.0);
-                let fr = Rect::new(338.0, 956.0, 228.0, 70.0);
+                let fw = if favorited { (16.0 + 32.0 + 12.0 + ui.measure(&s::word("FAVORITED"), Font::Regular, BUTTON) + 26.0).max(228.0) } else { 228.0 };
+                let fr = Rect::new(338.0, 956.0, fw, 70.0);
                 let pf = ui.selectable(play_sel, pr);
                 let ff = ui.selectable(fav_sel, fr);
                 ui.rect(pr, if pf { [0.2, 0.85, 0.45] } else { GREEN_TEXT }, 1.0);
                 ui.label(&s::word("PLAY"), Font::Regular, BUTTON, pr, Align::Center, Align::Center, if pf { TEXT_SELECTED } else { WHITE }, 1.0);
                 ui.rect(fr, if ff { ED_BLUE } else { GREY_BUTTON }, 1.0);
-                let ft = if favorited { "FAVORITED" } else { "FAVORITE" };
-                ui.label(&s::word(ft), Font::Regular, BUTTON, fr, Align::Center, Align::Center, if ff { TEXT_SELECTED } else { WHITE }, 1.0);
+                let tc = if ff { TEXT_SELECTED } else { WHITE };
+                if favorited {
+                    ui.image("rbxasset://textures/ui/Shell/Icons/FavoriteStar@1080.png", Rect::new(fr.x + 16.0, fr.y + 20.0, 32.0, 31.0), WHITE, 1.0);
+                    ui.label(&s::word("FAVORITED"), Font::Regular, BUTTON, Rect::new(fr.x + 60.0, fr.y, fr.w - 73.0, fr.h), Align::Center, Align::Center, tc, 1.0);
+                } else {
+                    ui.label(&s::word("FAVORITE"), Font::Regular, BUTTON, fr, Align::Center, Align::Center, tc, 1.0);
+                }
                 if pf {
                     ui.selection_box(pr, 4.0);
                 }
@@ -4821,15 +5291,7 @@ impl Shell {
             self.launch(ui, JoinTarget::Place(g.place_id), name, d.creator.clone(), Some(g.place_id));
         } else if let (true, Some(g)) = (fav, &g) {
             audio.play("ButtonPress", 1.0);
-            let universe = g.universe_id;
-            if let (Some(sess), Some(dd)) = (self.session.clone(), self.details.get_mut(&universe)) {
-                let v = !dd.is_favorited;
-                dd.is_favorited = v;
-                spawn(&self.tx, move || {
-                    let ok = sess.set_favorite(universe, v).is_ok();
-                    Msg::Favorited(universe, v, ok)
-                });
-            }
+            self.toggle_favorite(g.universe_id);
         } else if let Some((u, pl)) = open {
             audio.play("ButtonPress", 1.0);
             self.open_game(ui, audio, u, pl);
@@ -5531,13 +5993,71 @@ fn draw_sidebar_panel(ui: &mut Ui, items: &[String], interactive: bool, offset: 
 }
 
 /// Templates/BaseScreen: back icon + "BACK", title at y=122
+/// The focus ring of a v3.0 pill: a steady 3px outline with a brighter patch travelling round it.
+thread_local! {
+    static V3_ANIM: std::cell::RefCell<std::collections::HashMap<u64, (f32, f32, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Eased ring and fill alphas for one v3.0 pill, stepped by the time since it was last drawn.
+fn v3_anim(key: u64, ring: bool, fill: bool, now: f32) -> (f32, f32) {
+    V3_ANIM.with(|m| {
+        let mut m = m.borrow_mut();
+        let e = m.entry(key).or_insert((if ring { 1.0 } else { 0.0 }, if fill { 1.0 } else { 0.0 }, now));
+        let dt = (now - e.2).clamp(0.0, 0.1);
+        e.2 = now;
+        let step = |v: f32, target: bool, secs: f32| if target { (v + dt / secs).min(1.0) } else { (v - dt / secs).max(0.0) };
+        e.0 = step(e.0, ring, 0.13);
+        e.1 = step(e.1, fill, 0.27);
+        (e.0, e.1)
+    })
+}
+
+fn v3_ring(ui: &mut Ui, ring: Rect, fade: f32) {
+    ui.pill_ring(ring, WHITE, 0.6 * fade);
+    // the light: windows of the same ring art, brightest at the head and fading behind it
+    let rad = ring.h * 0.5;
+    let straight = ring.w - ring.h;
+    let arc = std::f32::consts::PI * rad;
+    let per = 2.0 * straight + 2.0 * arc;
+    let head = (ui.time * 0.6).fract() * per;
+    let step = 2.0;
+    let n = (per / step) as usize;
+    for k in 0..n {
+        let d = k as f32 * step;
+        let behind = (head - d).rem_euclid(per) / per;
+        let a = (1.0 - behind / 0.45).clamp(0.0, 1.0).powf(1.6) * 0.95;
+        if a < 0.03 {
+            continue;
+        }
+        let (x, y) = if d < straight {
+            (ring.x + rad + d, ring.y + 1.5)
+        } else if d < straight + arc {
+            let t = (d - straight) / rad - std::f32::consts::FRAC_PI_2;
+            (ring.x + ring.w - rad + (rad - 1.5) * t.cos(), ring.y + rad + (rad - 1.5) * t.sin())
+        } else if d < 2.0 * straight + arc {
+            (ring.x + ring.w - rad - (d - straight - arc), ring.y + ring.h - 1.5)
+        } else {
+            let t = (d - 2.0 * straight - arc) / rad + std::f32::consts::FRAC_PI_2;
+            (ring.x + rad + (rad - 1.5) * t.cos(), ring.y + rad + (rad - 1.5) * t.sin())
+        };
+        ui.push_clip(Rect::new(x - step * 0.5, y - 5.0, step, 10.0));
+        ui.pill_ring(ring, WHITE, a * fade);
+        ui.pop_clip();
+    }
+}
+
 fn back_and_title(ui: &mut Ui, title: &str) {
     let sa = SAFE;
-    let back = s::word("BACK");
-    let tw = ui.measure(&back, Font::Regular, BUTTON);
+    let v3 = V3_ON.load(std::sync::atomic::Ordering::Relaxed);
+    // v3.0 names the tab you came from ("FRIENDS") and writes the title in caps
+    let back = if v3 { V3_BACK.with(|b| b.borrow().clone()) } else { s::word("BACK") };
+    let size = if v3 { 28.0 } else { BUTTON };
+    let tw = ui.measure(&back, Font::Regular, size);
     ui.image("rbxasset://textures/ui/Shell/Icons/BackIcon@1080.png", Rect::new(sa.x, sa.y, 48.0, 48.0), WHITE, 1.0);
-    ui.label(&back, Font::Regular, BUTTON, Rect::new(sa.x + 56.0, sa.y, tw, 48.0), Align::Start, Align::Center, WHITE, 1.0);
-    let t = ui.fit(&s::word(title), Font::Light, HEADER, sa.w - 40.0);
+    ui.label(&back, Font::Regular, size, Rect::new(sa.x + 56.0, sa.y, tw, 48.0), Align::Start, Align::Center, WHITE, 1.0);
+    ui.click_zone(Rect::new(sa.x, sa.y, 56.0 + tw, 48.0), Btn::B);
+    let title = if v3 { s::word(title).to_uppercase() } else { s::word(title) };
+    let t = ui.fit(&title, Font::Light, HEADER, sa.w - 40.0);
     ui.label(&t, Font::Light, HEADER, Rect::new(sa.x + 16.0, sa.y + 122.0, sa.w, 35.0), Align::Start, Align::Center, WHITE, 1.0);
 }
 
@@ -5552,6 +6072,9 @@ fn button(ui: &mut Ui, sel: u64, r: Rect, label: &str, primary: bool) -> bool {
     };
     ui.nine_slice(BUTTON_IMG, r, [8.0, 8.0, 24.0, 24.0], col, 1.0);
     ui.label(label, Font::Regular, BUTTON, r, Align::Center, Align::Center, if f { TEXT_SELECTED } else { WHITE }, 1.0);
+    if f {
+        ui.selection_box(r, 4.0);
+    }
     ui.pressed(sel)
 }
 
@@ -5568,12 +6091,16 @@ fn more_button(ui: &mut Ui, sel: u64, r: Rect) -> bool {
 
 /// HintActionView: button glyph + label anchored to the bottom-right of the title-safe area.
 fn hint(ui: &mut Ui, img: &str, text: &str) {
+    if v3_hint(img, text) {
+        return;
+    }
     let text = &s::word(text);
     let sa = SAFE;
     let tw = ui.measure(text, Font::Regular, TITLE);
     let w = 83.0 + 8.0 + tw;
     let x = sa.x + sa.w - w;
     let y = sa.y + sa.h - 83.0;
+    hint_click(ui, img, Rect::new(x, y, w, 83.0));
     ui.image(img, Rect::new(x, y, 83.0, 83.0), WHITE, 1.0);
     ui.label(text, Font::Regular, TITLE, Rect::new(x + 91.0, y - 4.0, tw, 83.0), Align::Start, Align::Center, WHITE, 1.0);
 }
@@ -5734,25 +6261,102 @@ fn hex_rgb(hex: &str) -> [f32; 3] {
     [c(0), c(2), c(4)]
 }
 
+/// Clicking a hint presses the button its glyph shows.
+fn hint_click(ui: &mut Ui, img: &str, r: Rect) {
+    let b = match img.strip_suffix("Button.png").and_then(|s| s.chars().last()) {
+        Some('X') => Btn::X,
+        Some('Y') => Btn::Y,
+        Some('A') => Btn::A,
+        Some('B') => Btn::B,
+        _ => return,
+    };
+    ui.click_zone(r, b);
+}
+
 /// HintActionView whose right edge sits at `right`.
 fn hint_at(ui: &mut Ui, img: &str, text: &str, right: f32) {
+    if v3_hint(img, text) {
+        return;
+    }
     let text = &s::word(text);
     let tw = ui.measure(text, Font::Regular, TITLE);
     let x = right - 83.0 - 8.0 - tw;
     let y = SAFE.y + SAFE.h - 83.0;
+    hint_click(ui, img, Rect::new(x, y, 83.0 + 8.0 + tw, 83.0));
     ui.image(img, Rect::new(x, y, 83.0, 83.0), WHITE, 1.0);
     ui.label(text, Font::Regular, TITLE, Rect::new(x + 91.0, y - 4.0, tw, 83.0), Align::Start, Align::Center, WHITE, 1.0);
 }
 
 /// HintActionView anchored to the bottom-left of the title-safe area.
 fn hint_left(ui: &mut Ui, img: &str, text: &str) {
+    if v3_hint(img, text) {
+        return;
+    }
     let text = &s::word(text);
     let sa = SAFE;
     let tw = ui.measure(text, Font::Regular, TITLE);
     let y = sa.y + sa.h - 83.0;
     let x = sa.x;
+    hint_click(ui, img, Rect::new(x, y, 83.0 + 8.0 + tw, 83.0));
     ui.image(img, Rect::new(x, y, 83.0, 83.0), WHITE, 1.0);
     ui.label(text, Font::Regular, TITLE, Rect::new(x + 91.0, y - 4.0, tw, 83.0), Align::Start, Align::Center, WHITE, 1.0);
+}
+
+// >> v3 hints
+
+static V3_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static V3_BACK: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static V3_HINTS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// In v3.0 the hints are small and sit together in one dark pill at the bottom centre; the
+/// hint functions queue them and `draw_v3_hints` lays the pill out once per frame.
+fn v3_hint(img: &str, text: &str) -> bool {
+    if !V3_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    V3_HINTS.with(|h| h.borrow_mut().push((img.to_string(), s::word(text))));
+    true
+}
+
+fn draw_v3_hints(ui: &mut Ui) {
+    let mut items = V3_HINTS.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    if items.is_empty() {
+        return;
+    }
+    let letter = |img: &str| img.strip_suffix("Button.png").and_then(|s| s.chars().last());
+    // Y first, then X, then the rest in the order they were called
+    items.sort_by_key(|(img, _)| match letter(img) {
+        Some('Y') => 0,
+        Some('X') => 1,
+        _ => 2,
+    });
+    // two hints with the same words (Search on Y and on X) read as a glitch
+    let mut seen = Vec::new();
+    items.retain(|(_, t)| if seen.contains(t) { false } else { seen.push(t.clone()); true });
+    let size = 24.0;
+    let widths: Vec<f32> = items.iter().map(|(_, t)| 34.0 + 12.0 + ui.measure(t, Font::Regular, size)).collect();
+    let total: f32 = widths.iter().sum::<f32>() + 28.0 * (items.len() as f32 - 1.0) + 44.0;
+    let r = Rect::new((1920.0 - total) * 0.5, SAFE.y + SAFE.h - 22.0 - 52.0, total, 52.0);
+    ui.pill(r, [0.03, 0.03, 0.04], 0.8);
+    let mut x = r.x + 22.0;
+    for ((img, text), w) in items.iter().zip(widths) {
+        let disc = Rect::new(x, r.y + 9.0, 34.0, 34.0);
+        match letter(img) {
+            Some(c) => {
+                ui.pill(disc, WHITE, 1.0);
+                ui.label(&c.to_string(), Font::Bold, 22.0, disc, Align::Center, Align::Center, [0.1, 0.1, 0.12], 1.0);
+            }
+            None => {
+                ui.image(img, disc, WHITE, 1.0);
+            }
+        }
+        ui.label(text, Font::Regular, size, Rect::new(x + 46.0, r.y, w, r.h), Align::Start, Align::Center, WHITE, 1.0);
+        hint_click(ui, img, Rect::new(x, r.y, w, r.h));
+        x += w + 28.0;
+    }
 }
 
 // >> end << //

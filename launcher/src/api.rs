@@ -178,6 +178,16 @@ pub struct GameDetails {
     pub age_rating: Option<String>,
     pub can_vote: bool,
     pub user_vote: Option<bool>,
+    /// a game from the PC library (Steam / Epic / added by hand)
+    pub pc: bool,
+    /// the MORE DETAILS rows for PC games, in place of the Roblox ones
+    pub more: Vec<(String, String)>,
+    /// Steam achievements: (unlocked, name, description), unlocked first
+    pub achievements: Vec<(bool, String, String)>,
+    pub ach_done: usize,
+    pub ach_total: usize,
+    /// Steam's review label for the rating bar, like "Very Positive (96%)"
+    pub rating_text: String,
 }
 
 /// An avatar tile: one of the user's outfits, or a catalog bundle.
@@ -423,6 +433,8 @@ impl Session {
 
     pub fn game_icons(&self, universe_ids: &[u64]) -> Result<Vec<(u64, String)>> {
         let mut out = Vec::new();
+        let (pc, universe_ids): (Vec<u64>, Vec<u64>) = universe_ids.iter().partition(|u| crate::pcgames::is_pc(**u));
+        out.extend(pc.iter().filter_map(|u| crate::pcgames::icon(*u).map(|i| (*u, i))));
         for chunk in universe_ids.chunks(100) {
             let v = self.get(&format!(
                 "https://thumbnails.roblox.com/v1/games/icons?universeIds={}&returnPolicy=PlaceHolder&size=512x512&format=Png&isCircular=false",
@@ -450,6 +462,12 @@ impl Session {
                 title,
                 games: games.iter().map(game_from_json).collect(),
             });
+        }
+        if crate::pcgames::enabled() {
+            let games = crate::pcgames::all();
+            if !games.is_empty() {
+                out.push(Sort { id: "pc-games".into(), title: "PC Games".into(), games });
+            }
         }
         Ok(out)
     }
@@ -486,8 +504,12 @@ impl Session {
     }
 
     pub fn favorites(&self, uid: u64) -> Result<Vec<GameInfo>> {
+        let pc = if crate::pcgames::enabled() { crate::pcgames::favorites() } else { Vec::new() };
+        if crate::pcgames::only() {
+            return Ok(pc);
+        }
         let v = self.get(&format!("https://games.roblox.com/v2/users/{uid}/favorite/games?limit=50&sortOrder=Desc"))?;
-        Ok(v["data"]
+        let mut out: Vec<GameInfo> = v["data"]
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -498,7 +520,11 @@ impl Session {
                 name: g["name"].as_str().unwrap_or("").to_string(),
                 ..Default::default()
             })
-            .collect())
+            .collect();
+        // PC games come before any Roblox ones
+        let mut all = pc;
+        all.append(&mut out);
+        Ok(all)
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<GameInfo>> {
@@ -516,6 +542,9 @@ impl Session {
                 out.push(game_from_json(&g));
             }
         }
+        if crate::pcgames::enabled() {
+            out.extend(crate::pcgames::search(query));
+        }
         Ok(out)
     }
 
@@ -525,6 +554,9 @@ impl Session {
     }
 
     pub fn game_details(&self, universe_id: u64) -> Result<GameDetails> {
+        if crate::pcgames::is_pc(universe_id) {
+            return crate::pcgames::details(universe_id).ok_or_else(|| anyhow!("unknown PC game"));
+        }
         let v = self.get(&format!("https://games.roblox.com/v1/games?universeIds={universe_id}"))?;
         let g = &v["data"][0];
         let mut d = GameDetails {
@@ -796,6 +828,9 @@ impl Session {
     }
 
     pub fn set_favorite(&self, universe_id: u64, fav: bool) -> Result<()> {
+        if crate::pcgames::is_pc(universe_id) {
+            return crate::pcgames::set_favorite(universe_id, fav);
+        }
         self.post(&format!("https://games.roblox.com/v1/games/{universe_id}/favorites"), &json!({ "isFavorited": fav }))?;
         Ok(())
     }

@@ -48,6 +48,8 @@ pub struct Audio {
     pub loop_fading: bool,
     loop_fade: f32,
     loops: u32,
+    /// false while the window is in the background: sounds and music are silent
+    focused: bool,
 }
 
 impl Audio {
@@ -84,6 +86,7 @@ impl Audio {
             loop_fading: true,
             loop_fade: 1.0,
             loops: 0,
+            focused: true,
         }
     }
 
@@ -103,6 +106,17 @@ impl Audio {
             loop_fading: false,
             loop_fade: 1.0,
             loops: 0,
+            focused: true,
+        }
+    }
+
+    /// The window gained or lost focus; the music fades with `duck`, effects just stop.
+    pub fn set_focused(&mut self, on: bool) {
+        self.focused = on;
+        if !on {
+            if let Some(s) = &self.music {
+                s.set_volume(0.0);
+            }
         }
     }
 
@@ -113,6 +127,9 @@ impl Audio {
                 return;
             }
             self.last_move = Instant::now();
+        }
+        if !self.focused {
+            return;
         }
         let (Some(h), Some(d)) = (self.handle.as_ref(), self.data.get(name)) else { return };
         if let Ok(src) = Decoder::new(Cursor::new(d.clone())) {
@@ -130,6 +147,10 @@ impl Audio {
 
     /// Background music: loops RobloxMusic.ogg forever. The next play-through is queued
     /// while the current one is still playing so there is no gap at the loop point.
+    pub fn has_music(&self) -> bool {
+        self.music.is_some()
+    }
+
     pub fn start_music(&mut self) {
         let Some(h) = self.handle.as_ref() else { return };
         let Ok(sink) = Sink::try_new(h) else { return };
@@ -157,7 +178,8 @@ impl Audio {
         let fade_target = if self.loop_fading && self.loops > 0 { 0.45 } else { 1.0 };
         self.loop_fade += (fade_target - self.loop_fade) * (dt / 4.0).min(1.0);
         let Some(sink) = &self.music else { return };
-        sink.set_volume(0.33 * self.music_volume * self.duck * self.loop_fade);
+        let level = if self.focused { 0.33 * self.music_volume * self.duck * self.loop_fade } else { 0.0 };
+        sink.set_volume(level);
         if sink.len() < 2 {
             self.loops += 1;
             self.queue_music();
