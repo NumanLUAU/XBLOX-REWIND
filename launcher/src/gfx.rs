@@ -1874,9 +1874,11 @@ impl Gfx {
         }
         // bloom from bright pixels; the 2018 pipeline is clamped to 1.0 so its threshold sits lower
         let threshold = if self.lighting18 { 0.8 } else { 1.0 };
+        // wide sigma so a clipped window part melts into a halo instead of a hard-edged white shape
+        let bloom_sigma = 10.0;
         self.post_pass(enc, &self.down_pipe, &self.half_a, &self.quarter_a, 3, p(&self.half_a, [0.0, 0.0], 0.0, threshold));
-        self.post_pass(enc, &self.blur_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], 6.0, 0.0));
-        self.post_pass(enc, &self.blur_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], 6.0, 0.0));
+        self.post_pass(enc, &self.blur_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], bloom_sigma, 0.0));
+        self.post_pass(enc, &self.blur_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], bloom_sigma, 0.0));
 
         let cc = CcParams {
             brightness: fx.brightness,

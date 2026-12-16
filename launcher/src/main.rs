@@ -394,6 +394,10 @@ impl App {
                 // AvatarStarterScriptV2: the character stands at baseCharacterCFrame (HumanoidRootPart 3 studs up)
                 let path = self.content.root.join("xboxassets").join("AvatarEditor2018.rbxl");
                 self.load_scene_from(&path, None);
+                // keep the sparkles and the big window glow; the mid-size BigBloom discs read as grey bokeh on the ceiling
+                if let Some(s) = self.scene.as_mut() {
+                    s.emitters.retain(|e| e.size.first().map_or(true, |z| z.1 < 0.5 || z.1 > 2.0));
+                }
                 self.editor_stage = Some(rbxl::CFrame {
                     pos: glam::Vec3::new(15.276206, 3.71000099, -16.8211784),
                     rot: glam::Mat3::from_cols(glam::Vec3::new(0.766051888, 0.0, -0.642794013), glam::Vec3::Y, glam::Vec3::new(0.642794013, 0.0, 0.766051888)),
