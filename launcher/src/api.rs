@@ -894,6 +894,21 @@ impl Session {
             avatar: self.avatar_url(uid, "avatar", "720x720").unwrap_or_default(),
             ..Default::default()
         };
+        // users.roblox.com stopped returning the description; the website reads it from the
+        // profile platform's About component instead
+        if p.description.is_empty() {
+            let body = serde_json::json!({
+                "profileId": uid.to_string(),
+                "profileType": "User",
+                "components": [{ "component": "About" }],
+                "profilePlatformType": "Web",
+            });
+            if let Ok(v) = self.post("https://apis.roblox.com/profile-platform-api/v1/profiles/get", &body) {
+                if let Some(d) = v["components"]["About"]["description"].as_str() {
+                    p.description = d.to_string();
+                }
+            }
+        }
         let to_games = |v: &Value| -> Vec<GameInfo> {
             v["data"]
                 .as_array()

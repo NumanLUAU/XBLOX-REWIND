@@ -1698,7 +1698,7 @@ impl Shell {
             Some(Screen::GameDetail { .. }) => self.game_detail(ui, input, audio, blocked),
             Some(Screen::Social { .. }) => self.social_screen(ui, input, audio, blocked),
             Some(Screen::Settings { .. }) => self.settings(ui, input, audio, blocked, &mut ev),
-            Some(Screen::Robux { .. }) => self.robux_screen(ui, audio, blocked),
+            Some(Screen::Robux { .. }) => self.robux_screen(ui, input, audio, blocked),
             Some(Screen::Account { .. }) => self.account(ui, input, audio, blocked, &mut ev),
             Some(Screen::Overscan { .. }) => self.overscan_screen(ui, input, audio, blocked, &mut ev),
             Some(Screen::Search { .. }) => {
@@ -4483,7 +4483,7 @@ impl Shell {
         }
     }
 
-    fn robux_screen(&mut self, ui: &mut Ui, audio: &mut Audio, blocked: bool) {
+    fn robux_screen(&mut self, ui: &mut Ui, input: &Input, audio: &mut Audio, blocked: bool) {
         let Some(Screen::Robux { t0 }) = self.stack.last() else { return };
         let t0 = *t0;
         let sa = SAFE;
@@ -4495,6 +4495,11 @@ impl Shell {
             ui.set_focus(id("robux", 0));
         }
         self.end_fade(ui, old);
+        // B and the Back button leave the store (the buy overlay takes B first while it is open)
+        if !blocked && self.overlay.is_none() && input.has(Btn::B) {
+            audio.play("ButtonPress", 1.0);
+            self.pop(ui);
+        }
     }
 
 
