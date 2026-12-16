@@ -231,26 +231,6 @@ fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     return mix(g.fog_color.rgb * 0.8, mix(g.fog_color.rgb, vec3<f32>(0.55, 0.7, 0.95), 0.5), t);
 }
 
-const TERR_TILES = array<vec3<u32>, 23>(vec3<u32>(0u, 0u, 0u), vec3<u32>(0u, 0u, 0u), vec3<u32>(0u, 1u, 2u), vec3<u32>(3u, 3u, 3u), vec3<u32>(4u, 5u, 5u), vec3<u32>(6u, 6u, 6u), vec3<u32>(7u, 8u, 8u), vec3<u32>(9u, 9u, 9u), vec3<u32>(10u, 10u, 10u), vec3<u32>(11u, 12u, 13u), vec3<u32>(14u, 14u, 14u), vec3<u32>(15u, 16u, 17u), vec3<u32>(18u, 18u, 18u), vec3<u32>(19u, 19u, 19u), vec3<u32>(20u, 20u, 20u), vec3<u32>(21u, 21u, 21u), vec3<u32>(22u, 23u, 23u), vec3<u32>(24u, 25u, 25u), vec3<u32>(26u, 27u, 27u), vec3<u32>(28u, 29u, 29u), vec3<u32>(30u, 31u, 31u), vec3<u32>(32u, 33u, 33u), vec3<u32>(34u, 35u, 35u));
-const TERR_TILING = array<vec3<f32>, 23>(vec3<f32>(0.25, 0.25, 0.25), vec3<f32>(0.25, 0.25, 0.25), vec3<f32>(0.25, 0.2, 0.45), vec3<f32>(0.55, 0.55, 0.55), vec3<f32>(0.5, 0.4, 0.4), vec3<f32>(0.8, 0.8, 0.8), vec3<f32>(0.25, 0.25, 0.25), vec3<f32>(0.8, 0.8, 0.8), vec3<f32>(0.55, 0.55, 0.55), vec3<f32>(0.23, 0.2, 0.23), vec3<f32>(0.3, 0.3, 0.3), vec3<f32>(0.5, 0.3, 0.45), vec3<f32>(0.3, 0.3, 0.3), vec3<f32>(0.55, 0.55, 0.55), vec3<f32>(0.3, 0.3, 0.3), vec3<f32>(0.28, 0.28, 0.28), vec3<f32>(0.25, 0.2, 0.2), vec3<f32>(0.23, 0.2, 0.2), vec3<f32>(0.25, 0.25, 0.25), vec3<f32>(0.25, 0.25, 0.25), vec3<f32>(0.23, 0.2, 0.2), vec3<f32>(0.25, 0.25, 0.25), vec3<f32>(0.46, 0.46, 0.46));
-
-// Terrain atlas: 6x6 tiles of 128 px in a 1024 px sheet. R holds luminance detail with the tile
-// mean at 0.5, G and B the tangent-space normal x and y, A the specular intensity.
-fn terr_tile(tile: u32, c: vec2<f32>) -> vec4<f32> {
-    let f = fract(c);
-    let cell = vec2<f32>(f32(tile % 6u), f32(tile / 6u));
-    let uv = (cell + 0.5) / 6.0 + (f - 0.5) * 0.125;
-    return textureSampleGrad(tex, smp, uv, dpdx(c) * 0.125, dpdy(c) * 0.125);
-}
-
-// Two samples at unrelated scales so the 4-stud repeat does not show.
-fn terr_layer(tile: u32, c: vec2<f32>) -> vec4<f32> {
-    let a = terr_tile(tile, c);
-    let b = terr_tile(tile, c * 0.27 + vec2<f32>(0.37, 0.71));
-    return mix(a, b, 0.4);
-}
-
-
 // Water: 25 animation frames of the client's wave normal map (R = x, G = y), 5x5 cells of 136 px
 // holding 128 px frames with a wrapped 4 px border.
 fn water_frame(frame: u32, c: vec2<f32>, lod: f32) -> vec2<f32> {
@@ -278,8 +258,7 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
     let flags = v.extra.y;
     let surfaces = v.extra.x;
     let reflectance = bitcast<f32>(v.extra.z);
-    var mat = u32(v.material + 0.5);
-    if ((flags & 8u) != 0u) { mat = u32(v.uv.x + 0.5); }
+    let mat = u32(v.material + 0.5);
 
     var base = v.color.rgb;
     var alpha = v.color.a;
@@ -329,50 +308,7 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
     }
 
     var m = material(mat, v.obj);
-    if ((flags & 8u) == 0u) {
-        base = base * m.x;
-    } else {
-        let tm = min(u32(v.uv.y + 0.5), 22u);
-        let tiles = TERR_TILES[tm];
-        let tiling = TERR_TILING[tm];
-        let w = v.world;
-        let dist = length(g.cam_pos.xyz - w);
-        let near = 1.0 - smoothstep(50.0, 220.0, dist);
-        let top_w = smoothstep(0.35, 0.75, n.y);
-        let bot_w = smoothstep(0.35, 0.75, -n.y);
-        let side_w = max(1.0 - top_w - bot_w, 0.0);
-        let sx = abs(n.x) / max(abs(n.x) + abs(n.z), 1e-4);
-        var luma = 0.0;
-        var spec_i = 0.0;
-        var nrm = vec3<f32>(0.0);
-        if (top_w > 0.01) {
-            let t = terr_layer(tiles.x, w.xz * tiling.x);
-            luma = luma + t.r * top_w;
-            spec_i = spec_i + t.a * top_w;
-            nrm = nrm + vec3<f32>(t.g - 0.5, 0.0, t.b - 0.5) * top_w;
-        }
-        if (bot_w > 0.01) {
-            let t = terr_layer(tiles.z, w.xz * tiling.z);
-            luma = luma + t.r * bot_w;
-            spec_i = spec_i + t.a * bot_w;
-            nrm = nrm + vec3<f32>(t.g - 0.5, 0.0, t.b - 0.5) * bot_w;
-        }
-        if (side_w > 0.01) {
-            let a = terr_layer(tiles.y, w.zy * tiling.y);
-            let b = terr_layer(tiles.y, w.xy * tiling.y);
-            let t = mix(b, a, sx);
-            luma = luma + t.r * side_w;
-            spec_i = spec_i + t.a * side_w;
-            nrm = nrm + vec3<f32>((t.g - 0.5) * (1.0 - sx), t.b - 0.5, (t.g - 0.5) * sx) * side_w;
-        }
-        // mean luminance is 0.5, so 2x puts an average texel at the material colour
-        let detail = mix(1.0, clamp(luma * 2.0, 0.0, 2.4), near);
-        let broad = 0.84 + 0.32 * fbm(w * 0.12);
-        base = base * detail * broad;
-        n = normalize(n + nrm * 1.6 * near);
-        m.y = spec_i * 1.4 * near + m.y * 0.2;
-        m.z = 12.0;
-    }
+    base = base * m.x;
 
     if ((flags & 16u) != 0u) {
         let wd = length(g.cam_pos.xyz - v.world);

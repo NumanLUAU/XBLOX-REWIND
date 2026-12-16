@@ -9,6 +9,7 @@ use crate::lightgrid;
 use crate::mesh::{self, MeshData, Vertex};
 use crate::rbxl::CFrame;
 use crate::scene::{self, LightKind, MeshKey, Scene};
+use crate::terrain::{self, TVert};
 use crate::ui::{UiFrame, UiVertex};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
@@ -134,6 +135,27 @@ impl PostFx {
     }
 }
 
+/// Terrain constant tables (CB2 projection axes and per-layer parameters, CB4 per-layer tint).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TerrainTables {
+    proj_u: [[f32; 4]; 18],
+    proj_v: [[f32; 4]; 18],
+    layer: [[f32; 4]; 36],
+    tint: [[f32; 4]; 36],
+}
+
+impl TerrainTables {
+    fn new() -> Self {
+        let (proj_u, proj_v) = terrain::projection_axes();
+        let mut layer = [[0.0f32; 4]; 36];
+        for (l, p) in layer.iter_mut().zip(terrain::LAYER_PARAMS.iter()) {
+            *l = [p[0], p[1], p[2], 0.0];
+        }
+        TerrainTables { proj_u, proj_v, layer, tint: [[1.0, 1.0, 0.0, 0.0]; 36] }
+    }
+}
+
 struct GpuMesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
@@ -194,6 +216,13 @@ pub struct Gfx {
     scene_transparent_double: wgpu::RenderPipeline,
     scene_neon: wgpu::RenderPipeline,
     scene_neon_double: wgpu::RenderPipeline,
+    terrain_pipe: wgpu::RenderPipeline,
+    terrain_layout: wgpu::BindGroupLayout,
+    terrain_buf: wgpu::Buffer,
+    terrain_tables: TerrainTables,
+    terrain_bg: wgpu::BindGroup,
+    terrain_loaded: bool,
+    bc_ok: bool,
     shadow_pipe: wgpu::RenderPipeline,
     shadow_bg: wgpu::BindGroup,
     quad_alpha: wgpu::RenderPipeline,
@@ -302,8 +331,11 @@ impl Gfx {
             force_fallback_adapter: false,
         }))
         .ok_or_else(|| anyhow::anyhow!("no GPU adapter"))?;
+        // the terrain arrays ship block compressed (BC1 / BC3); every desktop GPU has them
+        let bc_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let bc_ok = !bc_features.is_empty();
         let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), memory_hints: Default::default() },
+            &wgpu::DeviceDescriptor { label: None, required_features: bc_features, required_limits: wgpu::Limits::default(), memory_hints: Default::default() },
             None,
         ))?;
         let size = window.inner_size();
@@ -502,6 +534,87 @@ impl Gfx {
         };
         let scene_neon = mk_scene(Some(neon_blend), false, Some(wgpu::Face::Back));
         let scene_neon_double = mk_scene(Some(neon_blend), false, None);
+
+        // >> terrain
+        let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/terrain.wgsl").into()),
+        });
+        let terrain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                tex_entry(1, FLOAT, wgpu::TextureViewDimension::D2Array),
+                tex_entry(2, FLOAT, wgpu::TextureViewDimension::D2Array),
+                tex_entry(3, FLOAT, wgpu::TextureViewDimension::D2Array),
+                sampler_entry(4, wgpu::SamplerBindingType::Filtering),
+            ],
+        });
+        let terrain_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&globals_layout, &terrain_layout],
+            push_constant_ranges: &[],
+        });
+        let terrain_vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<TVert>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Sint32, 2 => Uint8x4, 3 => Uint8x4, 4 => Uint8x4],
+        };
+        let terrain_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("terrain"),
+            layout: Some(&terrain_pl),
+            vertex: wgpu::VertexState { module: &terrain_shader, entry_point: Some("vs_terrain"), compilation_options: Default::default(), buffers: &[terrain_vertex] },
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: Some(depth_state(true)),
+            multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &terrain_shader,
+                entry_point: Some("fs_terrain"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: HDR, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let terrain_tables = TerrainTables::new();
+        let terrain_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain tables"),
+            contents: bytemuck::bytes_of(&terrain_tables),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        // grey stand-in arrays until the real ones load (or when the GPU has no BC support)
+        let terrain_bg = {
+            let flat = |rgba: [u8; 4]| {
+                let t = device.create_texture_with_data(
+                    &queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("terrain stand-in"),
+                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 36 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    Default::default(),
+                    &rgba.repeat(36),
+                );
+                t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+            };
+            let (a, n, sp) = (flat([128, 128, 128, 255]), flat([255, 128, 0, 128]), flat([0, 0, 0, 255]));
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &terrain_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: terrain_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&n) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&sp) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&linear_repeat) },
+                ],
+            })
+        };
 
         let shadow_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -778,6 +891,13 @@ impl Gfx {
             scene_transparent_double,
             scene_neon,
             scene_neon_double,
+            terrain_pipe,
+            terrain_layout,
+            terrain_buf,
+            terrain_tables,
+            terrain_bg,
+            terrain_loaded: false,
+            bc_ok,
             shadow_pipe,
             shadow_bg: shadow_globals_bg,
             quad_alpha,
@@ -884,6 +1004,104 @@ impl Gfx {
         }
         self.mesh_bounds.insert(key, (lo, hi));
         self.meshes.insert(key, MeshState::Ready(GpuMesh { vb, ib, count: m.indices.len() as u32 }));
+    }
+
+    /// A solid terrain chunk: unwelded corner vertices, drawn by the terrain pipeline.
+    pub fn upload_terrain(&mut self, key: MeshKey, verts: &[TVert]) {
+        if verts.is_empty() {
+            self.meshes.insert(key, MeshState::Failed);
+            return;
+        }
+        let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain vb"),
+            contents: bytemuck::cast_slice(verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ib = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("terrain ib"), size: 4, usage: wgpu::BufferUsages::INDEX, mapped_at_creation: false });
+        self.meshes.insert(key, MeshState::Ready(GpuMesh { vb, ib, count: verts.len() as u32 }));
+    }
+
+    /// Loads the 2018 terrain arrays (YCoCg diffuse, DXT5nm normal, specular; 36 layers, 10 mips)
+    /// from `dir`. Without BC support or files the grey stand-ins stay bound.
+    pub fn load_terrain_textures(&mut self, dir: &std::path::Path) {
+        if self.terrain_loaded || !self.bc_ok {
+            return;
+        }
+        let load = |name: &str, format: wgpu::TextureFormat| -> Option<wgpu::TextureView> {
+            let d = std::fs::read(dir.join(name)).ok()?;
+            // DDS header (128) + DX10 header (20); slices are stored layer by layer with their mips
+            if d.len() < 148 || &d[..4] != b"DDS " {
+                return None;
+            }
+            let rd = |o: usize| u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
+            let (h, w, mips, layers) = (rd(12), rd(16), rd(28), rd(140));
+            let t = self.device.create_texture_with_data(
+                &self.queue,
+                &wgpu::TextureDescriptor {
+                    label: Some(name),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers },
+                    mip_level_count: mips,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &d[148..],
+            );
+            Some(t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() }))
+        };
+        let (Some(a), Some(n), Some(sp)) = (
+            load("diffusearray.dds", wgpu::TextureFormat::Bc1RgbaUnorm),
+            load("normalarray.dds", wgpu::TextureFormat::Bc3RgbaUnorm),
+            load("speculararray.dds", wgpu::TextureFormat::Bc1RgbaUnorm),
+        ) else {
+            eprintln!("terrain: texture arrays missing in {}", dir.display());
+            return;
+        };
+        self.terrain_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.terrain_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.terrain_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&n) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&sp) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.linear_repeat) },
+            ],
+        });
+        self.terrain_loaded = true;
+    }
+
+    /// CB4: per-layer tint taking each material's authored colour to the place's MaterialColors
+    /// (`colors` is 3 bytes per material id; zeros mean the default).
+    pub fn set_terrain_tint(&mut self, colors: &[u8]) {
+        let ycocg = |c: [f32; 3]| {
+            let (r, g, b) = (c[0] / 255.0, c[1] / 255.0, c[2] / 255.0);
+            ((r + 2.0 * g + b) * 0.25, (r - b) * 0.5, (-r + 2.0 * g - b) * 0.25)
+        };
+        let mut tint = [[1.0f32, 1.0, 0.0, 0.0]; 36];
+        for m in 2..23usize {
+            let stored = if m * 3 + 2 < colors.len() { [colors[m * 3], colors[m * 3 + 1], colors[m * 3 + 2]] } else { [0; 3] };
+            if stored == [0, 0, 0] || stored == terrain::BASE_COLORS[m] {
+                continue;
+            }
+            let bc = terrain::BASE_COLORS[m];
+            let (yb, cob, cgb) = ycocg([bc[0] as f32, bc[1] as f32, bc[2] as f32]);
+            let (yt, cot, cgt) = ycocg([stored[0] as f32, stored[1] as f32, stored[2] as f32]);
+            let ymul = (yt / yb.max(1e-3)).clamp(0.0, 4.0);
+            // complex ratio (Co + i Cg) target / base; a near-grey authored colour has no hue to rotate
+            let den = cob * cob + cgb * cgb;
+            let (c, s) = if den < 1e-4 { (1.0, 0.0) } else { ((cot * cob + cgt * cgb) / den, (cgt * cob - cot * cgb) / den) };
+            for layer in 0..36u8 {
+                if terrain::layer_material(layer) as usize == m {
+                    tint[layer as usize] = [ymul, c, s, 0.0];
+                }
+            }
+        }
+        self.terrain_tables.tint = tint;
+        self.queue.write_buffer(&self.terrain_buf, 0, bytemuck::bytes_of(&self.terrain_tables));
     }
 
     pub fn mesh_failed(&mut self, key: MeshKey) {
@@ -1257,6 +1475,7 @@ impl Gfx {
         let mut opaque: Vec<(MeshKey, Option<&str>, InstanceData)> = Vec::new();
         let mut opaque_extra: Vec<(MeshKey, Option<&str>, InstanceData)> = Vec::new();
         let mut transparent: Vec<(f32, MeshKey, Option<&str>, InstanceData, bool)> = Vec::new();
+        let mut terrain_draws: Vec<MeshKey> = Vec::new();
         // extra parts (the avatar standing in the editor room) render with the scene, double sided
         let n_scene = scene.parts.len();
         for (pi, p) in scene.parts.iter().chain(extra.iter()).enumerate() {
@@ -1271,6 +1490,11 @@ impl Gfx {
             };
             let radius = p.size.length().max(scale.length()) * 0.5 + p.mesh_offset.length();
             if !frustum.sphere(p.cf.pos, radius) {
+                continue;
+            }
+            if p.flags & scene::FLAG_TERRAIN != 0 {
+                // smooth terrain has its own vertex format and pipeline, and never casts shadows in this engine
+                terrain_draws.push(p.mesh);
                 continue;
             }
             let model = p.cf.to_mat4() * Mat4::from_translation(p.mesh_offset);
@@ -1460,6 +1684,18 @@ impl Gfx {
                     pass.draw_indexed(0..m.count, 0, i as u32..j as u32);
                 }
                 i = j;
+            }
+
+            if !terrain_draws.is_empty() {
+                pass.set_pipeline(&self.terrain_pipe);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &self.terrain_bg, &[]);
+                for key in &terrain_draws {
+                    if let Some(MeshState::Ready(m)) = self.meshes.get(key) {
+                        pass.set_vertex_buffer(0, m.vb.slice(..));
+                        pass.draw(0..m.count, 0..1);
+                    }
+                }
             }
 
             if !quads.is_empty() {

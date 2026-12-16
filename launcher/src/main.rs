@@ -48,7 +48,7 @@ enum Job {
     SceneTex(String, anyhow::Result<Rgba>, bool),
     Sky(String, Option<Box<[Rgba; 6]>>, bool),
     /// generation of the scene it was built for, chunks
-    Terrain(u32, Vec<(glam::Vec3, mesh::MeshData, mesh::MeshData)>),
+    Terrain(u32, Vec<(glam::Vec3, Vec<terrain::TVert>, mesh::MeshData)>, Vec<u8>),
     Avatar(u64, Result<Arc<avatar::AvatarModel>, String>),
     /// animation pack / emote previewed in the avatar editor
     PreviewAnim(u64, Option<avatar::Anim>),
@@ -277,22 +277,21 @@ impl App {
                         gfx.set_scene_texture(&k, None)
                     }
                 },
-                Job::Terrain(gen, chunks) => {
+                Job::Terrain(gen, chunks, colors) => {
                     if gen != self.scene_gen {
                         continue;
                     }
                     self.terrain_pending = false;
-                    if let Ok(img) = assets::decode_image(include_bytes!("../assets/terrain/atlas.png")) {
-                        gfx.set_scene_texture(scene::TERRAIN_ATLAS, Some(&img));
-                    }
+                    gfx.load_terrain_textures(&find_root().join("xboxassets").join("textures").join("terrain"));
+                    gfx.set_terrain_tint(&colors);
                     if let Ok(img) = assets::decode_image(include_bytes!("../assets/terrain/water.png")) {
                         gfx.set_scene_texture(scene::WATER_ATLAS, Some(&img));
                     }
                     if let Some(scene) = self.scene.as_mut() {
                         for (i, (center, solid, water)) in chunks.into_iter().enumerate() {
-                            if !solid.indices.is_empty() {
+                            if !solid.is_empty() {
                                 let k = MeshKey::Terrain(i as u32 * 2);
-                                gfx.upload_mesh(k, &solid);
+                                gfx.upload_terrain(k, &solid);
                                 self.terrain_keys.push(k);
                                 scene.add_terrain_part(k, center, false);
                             }
@@ -493,13 +492,13 @@ impl App {
             let gen = self.scene_gen;
             self.pool.run(move || {
                 let chunks = match terrain::decode(&src.0) {
-                    Ok(grid) => terrain::build(&grid, &src.1).into_iter().map(|(k, a, b)| (terrain::chunk_center(&grid, k), a, b)).collect(),
+                    Ok(grid) => terrain::build(&grid).into_iter().map(|m| (m.center, m.solid, m.water)).collect(),
                     Err(e) => {
                         eprintln!("terrain: {e}");
                         Vec::new()
                     }
                 };
-                Job::Terrain(gen, chunks)
+                Job::Terrain(gen, chunks, src.1)
             });
         }
     }
@@ -1115,9 +1114,10 @@ fn export_web(dir: &Path) -> anyhow::Result<()> {
         let cell: f32 = std::env::var("XBOX_WEB_CELL").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0);
         let water_color = [(t.water_color.x * 255.0) as u8, (t.water_color.y * 255.0) as u8, (t.water_color.z * 255.0) as u8];
         let (mut solid_all, mut water_all) = (mesh::MeshData::default(), mesh::MeshData::default());
-        for (key, solid, water) in terrain::build(&grid, &t.colors) {
-            let center = terrain::chunk_center(&grid, key);
-            for (src, dst) in [(&solid, &mut solid_all), (&water, &mut water_all)] {
+        for chunk in terrain::build(&grid) {
+            let center = chunk.center;
+            let solid = chunk.solid_flat(&t.colors);
+            for (src, dst) in [(&solid, &mut solid_all), (&chunk.water, &mut water_all)] {
                 let base = dst.vertices.len() as u32;
                 dst.vertices.extend(src.vertices.iter().map(|v| mesh::Vertex { pos: (Vec3::from(v.pos) + center).into(), ..*v }));
                 dst.indices.extend(src.indices.iter().map(|i| base + i));

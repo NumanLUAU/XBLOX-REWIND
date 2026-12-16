@@ -31,10 +31,8 @@ pub enum MeshKey {
 
 pub const FLAG_STUDS: u32 = 1;
 pub const FLAG_VERTEX_COLOR: u32 = 2;
-/// Key of the terrain tile atlas in the scene texture table.
-pub const TERRAIN_ATLAS: &str = "terrain://atlas";
 pub const FLAG_TEXTURED: u32 = 4;
-/// material id comes from the vertex (smooth terrain)
+/// solid smooth terrain: drawn by the terrain pipeline, never by the part pipeline
 pub const FLAG_TERRAIN: u32 = 8;
 pub const FLAG_WATER: u32 = 16;
 /// Key of the water wave frames in the scene texture table.
@@ -526,7 +524,7 @@ impl Scene {
         }
     }
 
-    /// Add a smooth-terrain chunk mesh as a static part centred on `center`.
+    /// Add a smooth-terrain chunk (solid or water) as a static part centred on `center`.
     pub fn add_terrain_part(&mut self, key: MeshKey, center: Vec3, water: bool) {
         let (color, alpha) = match &self.terrain {
             Some(t) if water => (t.water_color, 1.0 - t.water_transparency),
@@ -545,8 +543,8 @@ impl Scene {
             reflectance: 0.0,
             material: if water { 272 } else { 256 },
             surfaces: 0,
-            flags: if water { FLAG_WATER } else { FLAG_TERRAIN | FLAG_VERTEX_COLOR },
-            texture: Some(if water { WATER_ATLAS } else { TERRAIN_ATLAS }.to_string()),
+            flags: if water { FLAG_WATER } else { FLAG_TERRAIN },
+            texture: if water { Some(WATER_ATLAS.to_string()) } else { None },
             visible: true,
         });
     }
