@@ -376,6 +376,11 @@ impl App {
         self.lobby = st.lobby;
     }
 
+    /// The 2017 to 2019 editors used the shop room in places/AvatarEditor.rbxl, not the 2022 NewModel room.
+    fn editor_era18(&self) -> bool {
+        matches!(self.shell.cfg.ui("Avatar Editor"), "2017" | "2018" | "2019")
+    }
+
     fn set_editor_room(&mut self, on: bool) {
         self.editor_room = on;
         // both worlds stay loaded: switching swaps them instead of rebuilding
@@ -383,6 +388,19 @@ impl App {
             self.menu_stash = self.stash_scene();
             if let Some(st) = self.editor_stash.take() {
                 self.restore_scene(st);
+                return;
+            }
+            if self.editor_era18() {
+                // AvatarStarterScriptV2: the character stands at baseCharacterCFrame (HumanoidRootPart 3 studs up)
+                let path = self.content.root.join("xboxassets").join("AvatarEditor2018.rbxl");
+                self.load_scene_from(&path, None);
+                self.editor_stage = Some(rbxl::CFrame {
+                    pos: glam::Vec3::new(15.276206, 3.71000099, -16.8211784),
+                    rot: glam::Mat3::from_cols(glam::Vec3::new(0.766051888, 0.0, -0.642794013), glam::Vec3::Y, glam::Vec3::new(0.642794013, 0.0, 0.766051888)),
+                });
+                if let Some(s) = self.scene.as_mut() {
+                    s.set_zone("AvatarEditor", 0.0);
+                }
                 return;
             }
             let path = self.content.root.join("xboxassets").join("AvatarEditor.rbxl");
@@ -768,6 +786,7 @@ impl App {
         for key in ui.tex_requests.drain(..) {
             self.images.request(&key, image_session.clone());
         }
+        let era18 = self.editor_era18();
         let gfx = self.gfx.as_mut().unwrap();
         for (key, res) in self.images.poll() {
             match res {
@@ -792,7 +811,15 @@ impl App {
         if let (Some(scene), Some(_), true) = (self.scene.as_mut(), self.scene_started, self.editor_room) {
             scene.update(now, dt);
             fx = Some(if self.shell.cfg.background_filter { gfx::PostFx { clear: 0.62, bloom: 0.2, ..gfx::PostFx::menu() } } else { gfx::PostFx { bloom: 0.2, ..Default::default() } });
-            cam = Some(avatar::editor_camera(self.editor_stage));
+            cam = Some(if era18 {
+                // cameraCFrames.default from the 2018 AvatarStarterScriptV2
+                rbxl::CFrame {
+                    pos: glam::Vec3::new(10.2426682, 5.1197648, -30.9536419),
+                    rot: glam::Mat3::from_cols(glam::Vec3::new(-0.946675897, 0.0, 0.322187454), glam::Vec3::new(0.123298854, 0.92387563, 0.36228618), glam::Vec3::new(-0.297661126, 0.382692933, -0.874610782)),
+                }
+            } else {
+                avatar::editor_camera(self.editor_stage)
+            });
         } else if let (Some(scene), Some(_), true) = (self.scene.as_mut(), self.scene_started, self.lobby) {
             scene.update(now, dt);
             // the menu's dark blue background filter, like the Shell behind it
