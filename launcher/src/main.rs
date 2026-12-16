@@ -806,7 +806,8 @@ impl App {
         let mut fx = None;
         if let (Some(scene), Some(_), true) = (self.scene.as_mut(), self.scene_started, self.editor_room) {
             scene.update(now, dt);
-            fx = Some(if self.shell.cfg.background_filter { gfx::PostFx { clear: 0.62, bloom: 0.2, ..gfx::PostFx::menu() } } else { gfx::PostFx { bloom: 0.2, ..Default::default() } });
+            let grade = if era18 { 0.35 } else { 0.0 };
+            fx = Some(if self.shell.cfg.background_filter { gfx::PostFx { clear: 0.62, bloom: 0.3, vignette: 0.45, base_grade: grade, ..gfx::PostFx::menu() } } else { gfx::PostFx { bloom: 0.3, vignette: 0.45, base_grade: grade, ..Default::default() } });
             cam = Some(if era18 {
                 // CharacterManager.handleCameraChange: LayoutInfo.CameraDefaultPosition looking at the torso;
                 // the console's CameraCenterScreenPosition is (0,0), so there is no extra yaw or pitch.

@@ -3369,8 +3369,9 @@ impl Shell {
         } else {
             Rect::new(left.x, left.y + 30.0, left.w, left.h - 30.0)
         };
-        let side = if v3 { pic.w.max(pic.h) } else { pic.w.min(pic.h) * 1.05 };
-        let img = Rect::new(pic.center().x - side * 0.5, pic.center().y - side * 0.5, side, side);
+        // the thumbnail is a full-height figure; 0.68 keeps headroom and clears the editor hint bar
+        let side = (if v3 { pic.w.max(pic.h) } else { pic.w.min(pic.h) * 1.05 }) * 0.68;
+        let img = Rect::new(pic.center().x - side * 0.5, pic.center().y - side * 0.5 - pic.h * 0.04, side, side);
         // GLOW_BASE_RPM 2, GLOW_TOP_RPM -0.5, transparency 0.2. Scaled so the halo fades out inside the pane.
         let k = if v3 { 1.0 } else { (left.w * 1.15).min(left.h * 1.05) / 1015.0 };
         if v3 {
@@ -3378,7 +3379,7 @@ impl Shell {
         }
         let t = ui.time;
         let fade_k = ((t - self.avatar_fade.0) / 0.75).clamp(0.0, 1.0);
-        let glow_a = 0.8 * if self.avatar_fade.1.is_some() { ease_in_out_quad(fade_k) } else { 1.0 };
+        let glow_a = 0.4 * if self.avatar_fade.1.is_some() { ease_in_out_quad(fade_k) } else { 1.0 };
         ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowBase.png", img.center(), Vec2::new(1015.0, 1002.0) * k, (t * 2.0 * 6.0).to_radians(), glow_a);
         ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowTop.png", img.center(), Vec2::new(1026.0, 1009.0) * k, (t * -0.5 * 6.0).to_radians(), glow_a);
         {

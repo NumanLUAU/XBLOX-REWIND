@@ -24,10 +24,6 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MSAA: u32 = 4;
 const SHADOW_SIZE: u32 = 2048;
 const MAX_LIGHTS: usize = 48;
-/// 2018 glow constants (CB1[5].xy bright pass, CB1[4].y strength): not in the shader packs, tuned by eye
-const GLOW_K0: f32 = 0.5;
-const GLOW_K1: f32 = 24.0;
-const GLOW_STRENGTH: f32 = 1.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -96,7 +92,7 @@ struct PostParams {
     dir: [f32; 2],
     sigma: f32,
     threshold: f32,
-    glow: [f32; 2],
+    pad: [f32; 2],
 }
 
 #[repr(C)]
@@ -120,11 +116,15 @@ pub struct PostFx {
     pub clear: f32,
     /// bloom strength
     pub bloom: f32,
+    /// edge shading strength (0 off)
+    pub vignette: f32,
+    /// contrast added to the whole frame, saturation follows at half of it
+    pub base_grade: f32,
 }
 
 impl Default for PostFx {
     fn default() -> Self {
-        PostFx { brightness: 0.0, contrast: 0.0, saturation: 0.0, tint: Vec3::ONE, blur: 0.0, clear: 0.0, bloom: 0.45 }
+        PostFx { brightness: 0.0, contrast: 0.0, saturation: 0.0, tint: Vec3::ONE, blur: 0.0, clear: 0.0, bloom: 0.45, vignette: 0.3, base_grade: 0.0 }
     }
 }
 
@@ -251,8 +251,6 @@ pub struct Gfx {
     comp_layout: wgpu::BindGroupLayout,
     down_pipe: wgpu::RenderPipeline,
     blur_pipe: wgpu::RenderPipeline,
-    glow_down_pipe: wgpu::RenderPipeline,
-    blur4_pipe: wgpu::RenderPipeline,
     comp_pipe: wgpu::RenderPipeline,
     cc_buf: wgpu::Buffer,
     post_bufs: Vec<wgpu::Buffer>,
@@ -772,8 +770,6 @@ impl Gfx {
         };
         let down_pipe = mk_post(&post_pl, "fs_down", HDR);
         let blur_pipe = mk_post(&post_pl, "fs_blur", HDR);
-        let glow_down_pipe = mk_post(&post_pl, "fs_glow_down", HDR);
-        let blur4_pipe = mk_post(&post_pl, "fs_blur4", HDR);
         let comp_pipe = mk_post(&comp_pl, "fs_composite", config.format);
         let cc_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cc"),
@@ -916,8 +912,6 @@ impl Gfx {
             comp_layout,
             down_pipe,
             blur_pipe,
-            glow_down_pipe,
-            blur4_pipe,
             comp_pipe,
             cc_buf,
             post_bufs,
@@ -1439,12 +1433,14 @@ impl Gfx {
             let off = -origin * sc;
             grid_offset = [off.x, off.y, off.z, 0.0];
         }
+        // the 2018 rooms author Ambient 0 and rely on the engine's fill; a floor keeps characters from going flat
+        let amb = if self.lighting18 { lighting.ambient.max(Vec3::new(0.26, 0.23, 0.2)) } else { lighting.ambient };
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             shadow_mat: shadow_mat.to_cols_array_2d(),
             cam_pos: [eye.x, eye.y, eye.z, scene_time()],
             sun_dir: [sun.x, sun.y, sun.z, lighting.brightness],
-            ambient: [lighting.ambient.x, lighting.ambient.y, lighting.ambient.z, if shadows_on { 1.0 } else { 0.0 }],
+            ambient: [amb.x, amb.y, amb.z, if shadows_on { 1.0 } else { 0.0 }],
             outdoor: [lighting.outdoor_ambient.x, lighting.outdoor_ambient.y, lighting.outdoor_ambient.z, lights.len() as f32],
             shift_top: lighting.shift_top.extend(0.0).into(),
             shift_bottom: lighting.shift_bottom.extend(0.0).into(),
@@ -1866,7 +1862,7 @@ impl Gfx {
             dir,
             sigma,
             threshold,
-            glow: [0.0; 2],
+            pad: [0.0; 2],
         };
         // BlurEffect: Size is roughly a pixel radius at 1080p
         let sigma_full = fx.blur * 0.55 * (h / 1080.0);
@@ -1876,19 +1872,11 @@ impl Gfx {
             self.post_pass(enc, &self.blur_pipe, &self.half_a, &self.half_b, 1, p(&self.half_a, [1.0, 0.0], sigma_half, 0.0));
             self.post_pass(enc, &self.blur_pipe, &self.half_b, &self.half_a, 2, p(&self.half_b, [0.0, 1.0], sigma_half, 0.0));
         }
-        if self.lighting18 {
-            // glow straight from the scene (alpha holds the Neon mask), blurred in all four channels
-            let mut gp = p(&self.hdr, [0.0, 0.0], 0.0, 0.0);
-            gp.glow = [GLOW_K0, GLOW_K1];
-            self.post_pass(enc, &self.glow_down_pipe, &self.hdr, &self.quarter_a, 3, gp);
-            self.post_pass(enc, &self.blur4_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], 4.0, 0.0));
-            self.post_pass(enc, &self.blur4_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], 4.0, 0.0));
-        } else {
-            // bloom from bright (neon / lights)
-            self.post_pass(enc, &self.down_pipe, &self.half_a, &self.quarter_a, 3, p(&self.half_a, [0.0, 0.0], 0.0, 1.05));
-            self.post_pass(enc, &self.blur_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], 4.0, 0.0));
-            self.post_pass(enc, &self.blur_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], 4.0, 0.0));
-        }
+        // bloom from bright pixels; the 2018 pipeline is clamped to 1.0 so its threshold sits lower
+        let threshold = if self.lighting18 { 0.8 } else { 1.0 };
+        self.post_pass(enc, &self.down_pipe, &self.half_a, &self.quarter_a, 3, p(&self.half_a, [0.0, 0.0], 0.0, threshold));
+        self.post_pass(enc, &self.blur_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], 6.0, 0.0));
+        self.post_pass(enc, &self.blur_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], 6.0, 0.0));
 
         let cc = CcParams {
             brightness: fx.brightness,
@@ -1896,7 +1884,7 @@ impl Gfx {
             saturation: fx.saturation,
             blur_mix: if sigma_half > 0.3 { (sigma_half / 1.5).min(1.0) } else { 0.0 },
             tint: fx.tint.extend(1.0).into(),
-            bloom: [fx.bloom, fx.clear, if self.lighting18 { 1.0 } else { 0.0 }, if fx.bloom > 0.0 { GLOW_STRENGTH } else { 0.0 }],
+            bloom: [fx.bloom, fx.clear, fx.vignette, fx.base_grade],
         };
         self.queue.write_buffer(&self.cc_buf, 0, bytemuck::bytes_of(&cc));
         self.queue.write_buffer(&self.post_bufs[6], 0, bytemuck::bytes_of(&p(&self.hdr, [0.0, 0.0], 0.0, 0.0)));
