@@ -2607,7 +2607,7 @@ impl Shell {
         let Some(Screen::AvatarEditor { t0, cat, sub, full }) = self.stack.last() else { return };
         if matches!(self.cfg.ui("Avatar Editor"), "2017" | "2018" | "2019") {
             // StarterGui.EdgeShading.Frame.Vig: ImageColor3 (1, 0.894, 0.796), ImageTransparency 0.4
-            ui.image("rbxassetid://167471372", Rect::new(0.0, 0.0, 1920.0, 1080.0), [1.0, 0.894, 0.796], 0.6);
+            ui.image("rbxassetid://167471372", ui.screen_rect(), [1.0, 0.894, 0.796], 0.6);
         }
         let (t0, mut cat, mut sub, mut full) = (*t0, *cat, *sub, *full);
         let old = self.fade(ui, t0);

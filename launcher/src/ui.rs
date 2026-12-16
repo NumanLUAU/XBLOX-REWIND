@@ -294,6 +294,15 @@ impl Ui {
         }
     }
 
+    /// The whole window in canvas coordinates. Full-screen overlays use this so they reach the
+    /// window edges when the window is not 16:9 (borderless fullscreen on a wide display).
+    pub fn screen_rect(&self) -> Rect {
+        let k = Vec2::new(self.scale * self.sx, self.scale);
+        let o = -self.offset / k;
+        let size = self.screen / k;
+        Rect::new(o.x, o.y, size.x, size.y)
+    }
+
     pub fn begin(&mut self, screen: Vec2, input: &Input, time: f32) {
         self.screen = screen;
         // AspectRatioProtector: fit 16:9
