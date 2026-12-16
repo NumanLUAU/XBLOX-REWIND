@@ -1156,15 +1156,25 @@ impl Gfx {
                 let mut next = vec![0u8; (nw * nh * 4) as usize];
                 for y in 0..nh {
                     for x in 0..nw {
-                        for c in 0..4 {
-                            let mut s = 0u32;
-                            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                                let sx = (x * 2 + dx).min(lw - 1);
-                                let sy = (y * 2 + dy).min(lh - 1);
-                                s += level_data[((sy * lw + sx) * 4 + c) as usize] as u32;
+                        // alpha-weighted box filter: plain averaging pulls the hidden colour of
+                        // transparent texels into cutout edges and leaves dark fringes in the distance
+                        let (mut acc, mut asum, mut plain) = ([0u32; 3], 0u32, [0u32; 3]);
+                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                            let sx = (x * 2 + dx).min(lw - 1);
+                            let sy = (y * 2 + dy).min(lh - 1);
+                            let i = ((sy * lw + sx) * 4) as usize;
+                            let a = level_data[i + 3] as u32;
+                            asum += a;
+                            for c in 0..3 {
+                                acc[c] += level_data[i + c] as u32 * a;
+                                plain[c] += level_data[i + c] as u32;
                             }
-                            next[((y * nw + x) * 4 + c) as usize] = (s / 4) as u8;
                         }
+                        let o = ((y * nw + x) * 4) as usize;
+                        for c in 0..3 {
+                            next[o + c] = if asum > 0 { (acc[c] / asum) as u8 } else { (plain[c] / 4) as u8 };
+                        }
+                        next[o + 3] = (asum / 4) as u8;
                     }
                 }
                 level_data = next;

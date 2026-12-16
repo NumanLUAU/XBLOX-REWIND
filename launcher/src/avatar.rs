@@ -485,17 +485,33 @@ fn blit(dst: &mut Rgba, src: &Rgba, rect: Option<[f32; 4]>) {
             if x >= dst.w || y >= dst.h {
                 continue;
             }
-            let sx = (((x as f32 - rx) / rw) * src.w as f32) as u32;
-            let sy = (((y as f32 - ry) / rh) * src.h as f32) as u32;
-            let si = ((sy.min(src.h - 1) * src.w + sx.min(src.w - 1)) * 4) as usize;
+            // bilinear on premultiplied texels: the 585x559 templates are shrunk onto smaller limb
+            // canvases and nearest sampling left jagged, shimmering clothing edges
+            let fx = (((x as f32 + 0.5 - rx) / rw) * src.w as f32 - 0.5).max(0.0);
+            let fy = (((y as f32 + 0.5 - ry) / rh) * src.h as f32 - 0.5).max(0.0);
+            let (x0, y0) = ((fx as u32).min(src.w - 1), (fy as u32).min(src.h - 1));
+            let (x1, y1) = ((x0 + 1).min(src.w - 1), (y0 + 1).min(src.h - 1));
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            let texel = |xx: u32, yy: u32| ((yy * src.w + xx) * 4) as usize;
+            let (i00, i10, i01, i11) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+            let w4 = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+            let idx = [i00, i10, i01, i11];
+            let mut pm = [0.0f32; 3];
+            let mut a = 0.0f32;
+            for k in 0..4 {
+                let ta = src.data[idx[k] + 3] as f32 / 255.0 * w4[k];
+                a += ta;
+                for c in 0..3 {
+                    pm[c] += src.data[idx[k] + c] as f32 * ta;
+                }
+            }
             let di = ((y * dst.w + x) * 4) as usize;
             // "over" compositing, alpha included (layers start transparent)
-            let a = src.data[si + 3] as f32 / 255.0;
             let da = dst.data[di + 3] as f32 / 255.0;
             let out_a = a + da * (1.0 - a);
             for c in 0..3 {
-                let v = (src.data[si + c] as f32 * a + dst.data[di + c] as f32 * da * (1.0 - a)) / out_a.max(1e-4);
-                dst.data[di + c] = v as u8;
+                let v = (pm[c] + dst.data[di + c] as f32 * da * (1.0 - a)) / out_a.max(1e-4);
+                dst.data[di + c] = v.min(255.0) as u8;
             }
             dst.data[di + 3] = (out_a * 255.0) as u8;
         }
