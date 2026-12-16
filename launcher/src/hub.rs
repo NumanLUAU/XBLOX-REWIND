@@ -129,8 +129,8 @@ pub const SETTINGS: &[Setting] = &[
         name: "Lighting",
         description: "Changes the type of lighting for the menu, which changed in 2020.",
         default: "Before 2020",
-        options: &["Before 2020", "After 2020", "After 2022"],
-        info: &["Roblox's old lighting.\nSeen before 2020.", "Roblox's current lighting.\nSeen since 2020.", "Identical to after 2020, but unions broke.\nSeen after 2022"],
+        options: &["Before 2020", "After 2020"],
+        info: &["Roblox's old lighting.\nSeen before 2020.", "Roblox's current lighting.\nSeen since 2020."],
     },
     Setting {
         name: "Age Ratings",
@@ -193,7 +193,7 @@ const PRESETS: &[Preset] = &[
         subs: &[(
             "Early",
             "Menu was revamped entirely as a secret beta.\nWas exclusive to Xbox Series X/S.",
-            &[("Avatar Editor", "2022"), ("Branding", "Modern"), ("Lighting", "After 2022"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v3.0"), ("Age Ratings", "On"), ("Loading Screen", "Current")],
+            &[("Avatar Editor", "2022"), ("Branding", "Modern"), ("Lighting", "After 2020"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v3.0"), ("Age Ratings", "On"), ("Loading Screen", "Current")],
         )],
     },
     Preset {
@@ -203,12 +203,12 @@ const PRESETS: &[Preset] = &[
             (
                 "Mid",
                 "Identical to 2021, but with a new Roblox logo. Also, a new loading screen.",
-                &[("Avatar Editor", "2021"), ("Branding", "Modern"), ("Lighting", "After 2022"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2022")],
+                &[("Avatar Editor", "2021"), ("Branding", "Modern"), ("Lighting", "After 2020"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "Off"), ("Loading Screen", "2022")],
             ),
             (
                 "Late",
                 "Avatar Editor added support for accessory adjustment and\ncustom profile pictures. Age Ratings were added.",
-                &[("Avatar Editor", "2022"), ("Branding", "Modern"), ("Lighting", "After 2022"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "On"), ("Loading Screen", "Current")],
+                &[("Avatar Editor", "2022"), ("Branding", "Modern"), ("Lighting", "After 2020"), ("Robux", "Modern"), ("Theme", "Mid 2022"), ("Uppercase Words", "Off"), ("Version", "v2.0"), ("Age Ratings", "On"), ("Loading Screen", "Current")],
             ),
         ],
     },

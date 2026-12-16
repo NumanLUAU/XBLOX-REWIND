@@ -648,8 +648,7 @@ impl App {
             let hev = self.hub.frame(&mut ui, &self.input, &mut self.audio, &mut self.shell.cfg);
             if hev.changed {
                 self.apply_config();
-                // "After 2022" is the original Lobby3D with its broken unions
-                let want = lobby_file(&self.content.root, &self.shell.cfg);
+                let want = lobby_file(&self.content.root);
                 if self.lobby && want != self.lobby_loaded {
                     self.load_scene(&want, true);
                 }
@@ -1018,15 +1017,9 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Lobby3D for the configuration hub: the fixed copy, or the original (broken unions) for "After 2022" lighting.
-fn lobby_file(root: &Path, cfg: &config::Config) -> PathBuf {
-    let dir = root.join("VRMenu").join("content").join("places");
-    let original = dir.join("Lobby3D.rbxl");
-    if cfg.ui("Lighting") == "After 2022" && original.exists() {
-        original
-    } else {
-        dir.join("Lobby3DFixed.rbxl")
-    }
+/// Lobby3D for the configuration hub: the copy with the repaired unions.
+fn lobby_file(root: &Path) -> PathBuf {
+    root.join("VRMenu").join("content").join("places").join("Lobby3DFixed.rbxl")
 }
 
 /// A loaded world kept aside (see App::stash_scene).
@@ -1425,7 +1418,7 @@ fn extract_scripts(path: &str, out: &str) -> anyhow::Result<()> {
     if debug.demo.is_some() || debug.autosignin {
         hub.active = false;
     }
-    let lobby_path = lobby_file(&root, &cfg);
+    let lobby_path = lobby_file(&root);
     let mut audio = audio::Audio::new(&content);
     audio.music_volume = cfg.music_volume;
     audio.sfx_volume = cfg.sfx_volume;

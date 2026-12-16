@@ -175,6 +175,12 @@ impl Config {
                 }
             }
         }
+        // the "After 2022" lighting option was removed; it rendered identically to "After 2020"
+        if let Some(v) = cfg.ui.get_mut("Lighting") {
+            if v == "After 2022" {
+                *v = "After 2020".to_string();
+            }
+        }
         cfg
     }
     pub fn save(&self) {
