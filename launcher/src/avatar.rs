@@ -1721,8 +1721,13 @@ pub fn editor_camera(stage: Option<CFrame>) -> CFrame {
 
 /// Camera framing the whole character from the front-left, like the avatar renders.
 pub fn camera(model: &AvatarModel, fov_deg: f32, turn: f32) -> CFrame {
+    camera_fit(model, fov_deg, turn, 0.62)
+}
+
+/// `camera` with the character filling `fill` of the half-height (bigger is farther away).
+pub fn camera_fit(model: &AvatarModel, fov_deg: f32, turn: f32, fill: f32) -> CFrame {
     let yaw = 20f32.to_radians() + turn;
-    let dist = (model.height * 0.62) / (fov_deg.to_radians() * 0.5).tan();
+    let dist = (model.height * fill) / (fov_deg.to_radians() * 0.5).tan();
     let dir = Vec3::new(yaw.sin(), 0.08, -yaw.cos()).normalize();
     let eye = model.center + dir * dist;
     let look = (model.center - eye).normalize();

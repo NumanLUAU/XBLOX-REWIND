@@ -3175,23 +3175,27 @@ impl Shell {
         let pic = Rect::new(left.x, left.y + 30.0, left.w, left.h - 30.0);
         let side = pic.w.min(pic.h) * 1.05;
         let img = Rect::new(pic.center().x - side * 0.5, pic.center().y - side * 0.5, side, side);
-        // GLOW_BASE_RPM 2, GLOW_TOP_RPM -0.5, transparency 0.2; sized to fade out inside the pane
+        // GLOW_BASE_RPM 2, GLOW_TOP_RPM -0.5, transparency 0.2. Scaled so the halo fades out inside the pane.
         let k = (left.w * 1.15).min(left.h * 1.05) / 1015.0;
         let t = ui.time;
         let fade_k = ((t - self.avatar_fade.0) / 0.75).clamp(0.0, 1.0);
         let glow_a = 0.8 * if self.avatar_fade.1.is_some() { ease_in_out_quad(fade_k) } else { 1.0 };
         ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowBase.png", img.center(), Vec2::new(1015.0, 1002.0) * k, (t * 2.0 * 6.0).to_radians(), glow_a);
         ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowTop.png", img.center(), Vec2::new(1026.0, 1009.0) * k, (t * -0.5 * 6.0).to_radians(), glow_a);
-        match self.avatar_full.clone() {
-            Some(u) if !u.is_empty() => {
-                // CrossfadeAvatarImage: old render fades out while the new one fades in (0.75s)
-                if let Some(old) = self.avatar_fade.1.clone().filter(|o| !o.is_empty() && fade_k < 1.0) {
-                    ui.image(&old, img, WHITE, 1.0 - ease_in_out_quad(fade_k));
+        if self.avatar3d && self.cfg.ui("Renders") != "Current" {
+            ui.image("avatar3d://self", img, WHITE, 1.0);
+        } else {
+            match self.avatar_full.clone() {
+                Some(u) if !u.is_empty() => {
+                    // CrossfadeAvatarImage: old render fades out while the new one fades in (0.75s)
+                    if let Some(old) = self.avatar_fade.1.clone().filter(|o| !o.is_empty() && fade_k < 1.0) {
+                        ui.image(&old, img, WHITE, 1.0 - ease_in_out_quad(fade_k));
+                    }
+                    ui.image(&u, img, WHITE, if self.avatar_fade.1.is_some() { ease_in_out_quad(fade_k) } else { 1.0 });
                 }
-                ui.image(&u, img, WHITE, if self.avatar_fade.1.is_some() { ease_in_out_quad(fade_k) } else { 1.0 });
+                Some(_) => {}
+                None => self.loading(ui, img.center()),
             }
-            Some(_) => {}
-            None => self.loading(ui, img.center()),
         }
         if self.equip_busy {
             self.loading(ui, img.center());

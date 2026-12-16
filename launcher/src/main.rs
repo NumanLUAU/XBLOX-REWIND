@@ -706,6 +706,10 @@ impl App {
                 self.pool.run(move || Job::Avatar(uid, avatar::load_desc(&content, &s, uid, &desc).map(Arc::new).map_err(|e| e.to_string())));
             }
         }
+        // local renders need the 3D avatar even outside the editor
+        if self.shell.cfg.ui("Renders") != "Current" && self.avatar.is_none() && !self.avatar_loading && self.shell.user_id().is_some() {
+            self.shell.avatar_dirty = true;
+        }
         // (re)build the 3D avatar after sign-in or an outfit change
         if self.shell.avatar_dirty && !self.avatar_loading {
             self.shell.avatar_dirty = false;
@@ -871,8 +875,23 @@ impl App {
             }
             _ => Vec::new(),
         };
+        // Local avatar render for the Avatar tab: the thumbnail scripts pose the character
+        // standing, and the 2021 action script uses a live pose instead of the rest pose.
+        let renders = self.shell.cfg.ui("Renders").to_string();
+        let local_avatar: Option<(Vec<scene::Part>, rbxl::CFrame)> = match (&self.avatar, self.editor_room, renders.as_str()) {
+            (Some(m), false, "2016" | "2018" | "2021") => {
+                let parts = if renders == "2021" {
+                    let (anim, t) = self.avatar_player.frame(m, now);
+                    m.pose_with(&|name| m.joint(anim, t, name))
+                } else {
+                    m.pose_with(&|name| m.joint(None, 0.0, name))
+                };
+                Some((parts, avatar::camera_fit(m, 30.0, 0.0, 0.78)))
+            }
+            _ => None,
+        };
         let no_ui = ui::UiFrame { vertices: Vec::new(), batches: Vec::new() };
-        gfx.render(scene_arg, None, &room_avatar, if self.hide_ui { &no_ui } else { &ui.frame }, None);
+        gfx.render(scene_arg, local_avatar.as_ref().map(|(p, c)| (p.as_slice(), c)), &room_avatar, if self.hide_ui { &no_ui } else { &ui.frame }, None);
         // the window stays hidden until there is a real frame to show (no white flash)
         if !window.is_visible().unwrap_or(true) {
             window.set_visible(true);
