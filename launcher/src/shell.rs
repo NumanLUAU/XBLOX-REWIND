@@ -72,6 +72,8 @@ const ED_ROW_W: f32 = 360.0;
 const ED_ROW_H: f32 = 80.0;
 const ED_STEP: f32 = 100.0;
 const ED_TEXT: f32 = 30.0;
+/// ConsoleButtonIndicators ButtonFontSize: the hint bar only, the lists keep ED_TEXT
+const ED_HINT_TEXT: f32 = 36.0;
 /// the card grid's scrolling frame ends 99px from the right: 3 x 150 + 2 x 20 wide
 const ED_GRID_X: f32 = 1920.0 - 99.0 - 490.0;
 const ED_TILE: f32 = 150.0;
@@ -81,8 +83,6 @@ const ED_TILE_BG: [f32; 3] = [48.0 / 255.0, 98.0 / 255.0, 125.0 / 255.0];
 const ED_GREEN: [f32; 3] = [40.0 / 255.0, 200.0 / 255.0, 90.0 / 255.0];
 const CIRCLE_IMG: &str = "rbxasset://glyphs/editor/Circle.png";
 const CORNER_IMG: &str = "rbxasset://glyphs/editor/Corner.png";
-const VIEW_IMG: &str = "rbxasset://glyphs/editor/View.png";
-const RS_IMG: &str = "rbxasset://glyphs/editor/RS.png";
 
 /// What an editor (sub) category shows.
 #[derive(Clone, Copy, PartialEq)]
@@ -438,6 +438,8 @@ pub struct Shell {
     wearing_id: Option<u64>,
     equip_busy: bool,
     avatar_fade: (f32, Option<String>),
+    /// editor hint bar full-view tween: (start time, progress at start, target is full view)
+    ed_full: (f32, f32, bool),
     outfit_scroll: f32,
     catalog_scroll: f32,
     vote_busy: bool,
@@ -604,6 +606,7 @@ impl Shell {
             wearing_id: None,
             equip_busy: false,
             avatar_fade: (0.0, None),
+            ed_full: (-10.0, 0.0, false),
             outfit_scroll: 0.0,
             catalog_scroll: 0.0,
             vote_busy: false,
@@ -2982,17 +2985,30 @@ impl Shell {
         const ICON: f32 = 83.0;
         let hy = 1080.0 - 60.0 - ICON;
         let switch_text = if r15 { "Switch to R6" } else { "Switch to R15" };
-        let full_text = if full { "Exit Full View" } else { "Full View" };
-        let w1 = ICON + 16.0 + ui.measure(switch_text, Font::Regular, ED_TEXT);
-        let w2 = ICON + 16.0 + ui.measure(full_text, Font::Regular, ED_TEXT);
-        let x1 = 960.0 - (w1 + 60.0 + w2) * 0.5;
+        // the switch container is as wide as the longer of its two strings, so the block never jumps
+        let tw_switch = ui.measure("Switch to R6", Font::Regular, ED_HINT_TEXT).max(ui.measure("Switch to R15", Font::Regular, ED_HINT_TEXT));
+        let full_text = if full { s::RETURN_TO_EDIT } else { "Full View" };
+        // full view: R3 + "Return to edit" tweens to the centre while the switch hint drops off the bottom (0.2 s Quad InOut)
+        let tween = |from: f32, to: f32, t0: f32| from + (to - from) * ease_in_out_quad(((ui.time - t0) / 0.2).clamp(0.0, 1.0));
+        if self.ed_full.2 != full {
+            let now_k = tween(self.ed_full.1, if self.ed_full.2 { 1.0 } else { 0.0 }, self.ed_full.0);
+            self.ed_full = (ui.time, now_k, full);
+        }
+        let k = tween(self.ed_full.1, if self.ed_full.2 { 1.0 } else { 0.0 }, self.ed_full.0);
+        let w1 = ICON + 16.0 + tw_switch;
+        let w2_normal = ICON + 16.0 + ui.measure("Full View", Font::Regular, ED_HINT_TEXT);
+        let w2_full = ICON + 16.0 + ui.measure(s::RETURN_TO_EDIT, Font::Regular, ED_HINT_TEXT);
+        let w2 = ICON + 16.0 + ui.measure(full_text, Font::Regular, ED_HINT_TEXT);
+        let x1 = 960.0 - (w1 + 60.0 + w2_normal) * 0.5;
         let x2 = x1 + w1 + 60.0;
-        ui.image("rbxasset://textures/ui/Shell/ButtonIcons/SelectButtonDark.png", Rect::new(x1, hy, ICON, ICON), WHITE, 1.0);
-        ui.label(switch_text, Font::Regular, ED_TEXT, Rect::new(x1 + ICON + 16.0, hy, w1, ICON), Align::Start, Align::Center, WHITE, 1.0);
+        let x2 = x2 + (960.0 - w2_full * 0.5 - x2) * k;
+        let hy1 = hy + (1080.0 + 100.0 - ICON - hy) * k;
+        ui.image("rbxasset://textures/ui/Shell/ButtonIcons/SelectButtonDark.png", Rect::new(x1, hy1, ICON, ICON), WHITE, 1.0);
+        ui.label(switch_text, Font::Regular, ED_HINT_TEXT, Rect::new(x1 + ICON + 16.0, hy1, w1, ICON), Align::Start, Align::Center, WHITE, 1.0);
         ui.image("rbxasset://textures/ui/Shell/ButtonIcons/R3ButtonDark.png", Rect::new(x2, hy, ICON, ICON), WHITE, 1.0);
-        ui.label(full_text, Font::Regular, ED_TEXT, Rect::new(x2 + ICON + 16.0, hy, w2, ICON), Align::Start, Align::Center, WHITE, 1.0);
+        ui.label(full_text, Font::Regular, ED_HINT_TEXT, Rect::new(x2 + ICON + 16.0, hy, w2, ICON), Align::Start, Align::Center, WHITE, 1.0);
         let clicked_in = |r: Rect| input.clicked && ui.mouse.map(|m| r.contains(m)).unwrap_or(false);
-        let switch_clicked = clicked_in(Rect::new(x1, hy, w1, ICON));
+        let switch_clicked = k < 0.5 && clicked_in(Rect::new(x1, hy1, w1, ICON));
         let full_clicked = clicked_in(Rect::new(x2, hy, w2, ICON));
 
         self.end_fade(ui, old);
