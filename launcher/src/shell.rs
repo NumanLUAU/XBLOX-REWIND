@@ -2572,8 +2572,17 @@ impl Shell {
         let f = ui.selectable(sel, r);
         let bg = if item.owned { [45.0 / 255.0, 96.0 / 255.0, 128.0 / 255.0] } else { CHARACTER_BG };
         ui.rect(r, bg, 1.0);
+        let v3 = self.cfg.ui("Version") >= "v3.0";
         if !item.thumb.is_empty() {
-            let tint = if item.owned { WHITE } else { [0.55, 0.55, 0.55] };
+            let tint = if item.owned {
+                WHITE
+            } else if v3 {
+                // AvatarTile: a black silhouette that fades to the real picture 0.17 s after focus (0.2 s ease-out)
+                let k = if f { ease_out_quad(((ui.time - ui.focus_since - 0.17) / 0.2).clamp(0.0, 1.0)) } else { 0.0 };
+                [k; 3]
+            } else {
+                [0.55, 0.55, 0.55]
+            };
             ui.image(&item.thumb, r, tint, 1.0);
         }
         if item.owned && self.wearing_id == Some(item.id) {
@@ -2581,14 +2590,25 @@ impl Shell {
         }
         if !item.owned {
             // PriceText: orange label in the top-right corner
+            let priced = v3 && matches!(item.price, Some(p) if p > 0);
             let text = match item.price {
+                Some(0) | None if v3 => s::word("Free"),
                 Some(0) | None => "FREE".to_string(),
-                Some(p) => format!("R$ {}", fmt_num(p)),
+                Some(p) => if v3 { fmt_num(p) } else { format!("R$ {}", fmt_num(p)) },
             };
-            let w = ui.measure(&text, Font::Regular, DESCRIPTION) + 28.0;
+            // PriceFrame: text width + 28, plus 6 + 24 for the Robux icon, right-aligned text 14 px from the edge
+            let tw = ui.measure(&text, Font::Regular, DESCRIPTION);
+            let w = tw + 28.0 + if priced { 30.0 } else { 0.0 };
             let pr = Rect::new(r.x + r.w - 6.0 - w, r.y + 6.0, w, 36.0);
             ui.rect(pr, [241.0 / 255.0, 116.0 / 255.0, 10.0 / 255.0], 1.0);
-            ui.label(&text, Font::Regular, DESCRIPTION, pr, Align::Center, Align::Center, [0.0; 3], 1.0);
+            if v3 {
+                if priced {
+                    ui.image("rbxasset://textures/ui/common/robux_small@3x.png", Rect::new(pr.x + 14.0, pr.y + 8.0, 24.0, 24.0), [0.0; 3], 1.0);
+                }
+                ui.label(&text, Font::Regular, DESCRIPTION, Rect::new(pr.x + pr.w - 14.0 - tw, pr.y, tw, pr.h), Align::End, Align::Center, [0.0; 3], 1.0);
+            } else {
+                ui.label(&text, Font::Regular, DESCRIPTION, pr, Align::Center, Align::Center, [0.0; 3], 1.0);
+            }
         }
         popup_text(ui, sel, r, &item.name);
         if f {
@@ -3280,11 +3300,21 @@ impl Shell {
         let left = Rect::new(p.x, p.y, p.w * 0.38, p.h);
         let name = self.user.as_ref().map(|u| u.display_name.clone()).unwrap_or_default();
         ui.label(&name, Font::Regular, SUBHEADER, Rect::new(left.x + 12.0, left.y, left.w, 25.0), Align::Start, Align::Center, WHITE, 1.0);
-        let pic = Rect::new(left.x, left.y + 30.0, left.w, left.h - 30.0);
-        let side = pic.w.min(pic.h) * 1.05;
+        let v3 = self.cfg.ui("Version") >= "v3.0";
+        // v3: ProfileImageContainer (0.68 x 0.9h-25 at 0.16, 0.05h+25), the render covers it and
+        // MyAvatarContainer clips; the glows keep their real 1015 px size
+        let pic = if v3 {
+            Rect::new(left.x + 0.16 * left.w, left.y + 0.05 * left.h + 25.0, 0.68 * left.w, 0.9 * left.h - 25.0)
+        } else {
+            Rect::new(left.x, left.y + 30.0, left.w, left.h - 30.0)
+        };
+        let side = if v3 { pic.w.max(pic.h) } else { pic.w.min(pic.h) * 1.05 };
         let img = Rect::new(pic.center().x - side * 0.5, pic.center().y - side * 0.5, side, side);
         // GLOW_BASE_RPM 2, GLOW_TOP_RPM -0.5, transparency 0.2. Scaled so the halo fades out inside the pane.
-        let k = (left.w * 1.15).min(left.h * 1.05) / 1015.0;
+        let k = if v3 { 1.0 } else { (left.w * 1.15).min(left.h * 1.05) / 1015.0 };
+        if v3 {
+            ui.push_clip(left);
+        }
         let t = ui.time;
         let fade_k = ((t - self.avatar_fade.0) / 0.75).clamp(0.0, 1.0);
         let glow_a = 0.8 * if self.avatar_fade.1.is_some() { ease_in_out_quad(fade_k) } else { 1.0 };
@@ -3306,6 +3336,9 @@ impl Shell {
         if self.equip_busy {
             self.loading(ui, img.center());
         }
+        if v3 {
+            ui.pop_clip();
+        }
 
         // SelectableAvatarsContainer: 60% width at 40%
         let right = Rect::new(p.x + p.w * 0.4, p.y, p.w * 0.6, p.h);
@@ -3315,7 +3348,7 @@ impl Shell {
                 return;
             }
             Some(Err(_)) => {
-                ui.paragraph("An error occurred. Please try again later.", Font::Bold, DESCRIPTION, Rect::new(right.x + right.w * 0.05, right.y, right.w * 0.9, 300.0), GREY_TEXT, 0.5, 4);
+                ui.paragraph("An error occurred. Please try again later.", Font::Bold, DESCRIPTION, Rect::new(right.x + right.w * 0.05, right.y, right.w * 0.9, if v3 { right.h - 125.0 } else { 300.0 }), GREY_TEXT, 0.5, 4);
                 return;
             }
             Some(Ok((o, c))) => (o.clone(), c.clone()),
@@ -3351,18 +3384,19 @@ impl Shell {
             }
             ui.pop_clip();
         };
+        let (t_mine, t_cat) = if v3 { (s::word("My Collection"), s::word("Catalog")) } else { ("MY OUTFITS".to_string(), "CATALOG".to_string()) };
         if outfits.is_empty() {
-            row(self, ui, "CATALOG", &catalog, right.y, 2, "avcat", false);
+            row(self, ui, &t_cat, &catalog, right.y, 2, "avcat", false);
         } else if catalog.is_empty() {
-            row(self, ui, "MY OUTFITS", &outfits, right.y, 2, "avown", true);
+            row(self, ui, &t_mine, &outfits, right.y, 2, "avown", true);
         } else {
-            row(self, ui, "MY OUTFITS", &outfits, right.y, 1, "avown", true);
-            row(self, ui, "CATALOG", &catalog, right.y + 320.0, 1, "avcat", false);
+            row(self, ui, &t_mine, &outfits, right.y, 1, "avown", true);
+            row(self, ui, &t_cat, &catalog, right.y + 320.0, 1, "avcat", false);
         }
         // HintActionView: X = Equip, shown for owned items that are not being worn
         let can_equip = focused_item.as_ref().map(|i| i.owned && self.wearing_id != Some(i.id)).unwrap_or(false);
         if can_equip {
-            hint(ui, &glyph('X'), "EQUIP");
+            hint(ui, &glyph('X'), if v3 { "Swap Avatar" } else { "EQUIP" });
         }
         hint_left(ui, &glyph('Y'), "AVATAR EDITOR");
         if blocked {
