@@ -36,11 +36,11 @@ const LIGHT_GREY_TEXT: [f32; 3] = [184.0 / 255.0, 184.0 / 255.0, 184.0 / 255.0];
 const BLUE_TEXT: [f32; 3] = [0.0, 116.0 / 255.0, 189.0 / 255.0];
 const GREEN_TEXT: [f32; 3] = [2.0 / 255.0, 183.0 / 255.0, 87.0 / 255.0];
 const RED_TEXT: [f32; 3] = [216.0 / 255.0, 104.0 / 255.0, 104.0 / 255.0];
-const TEXT_SELECTED: [f32; 3] = [19.0 / 255.0, 19.0 / 255.0, 19.0 / 255.0];
+const TEXT_SELECTED: [f32; 3] = [25.0 / 255.0, 25.0 / 255.0, 25.0 / 255.0];
 const LINE_BREAK: [f32; 3] = [78.0 / 255.0, 78.0 / 255.0, 78.0 / 255.0];
 const PAGE_DIVIDE: [f32; 3] = [151.0 / 255.0, 151.0 / 255.0, 151.0 / 255.0];
 const OVERLAY: [f32; 3] = [26.0 / 255.0, 57.0 / 255.0, 76.0 / 255.0];
-const BLUE_BUTTON: [f32; 3] = [50.0 / 255.0, 181.0 / 255.0, 1.0];
+const BLUE_BUTTON: [f32; 3] = [0.0, 162.0 / 255.0, 1.0];
 const GREY_SELECTION: [f32; 3] = [84.0 / 255.0, 99.0 / 255.0, 109.0 / 255.0];
 const GREEN_BUTTON: [f32; 3] = [2.0 / 255.0, 163.0 / 255.0, 77.0 / 255.0];
 const GREEN_SELECTED: [f32; 3] = [63.0 / 255.0, 198.0 / 255.0, 121.0 / 255.0];
@@ -212,6 +212,8 @@ const SPINNER: &str = "rbxasset://textures/ui/Shell/Icons/LoadingSpinner@1080.pn
 const SAFE: Rect = Rect::new(64.0 + 36.0, 32.0 + 7.5, 1920.0 - 128.0 - 72.0, 1080.0 - 64.0 - 15.0);
 const PANE_Y: f32 = 0.214 * 1001.0;
 const TAB_Y: f32 = 0.132 * 1001.0;
+// kept at the recorded caps size: the 32.4 title-case size from the code is not applied while labels stay uppercase
+const V3_TAB_TEXT: f32 = 28.0;
 
 const TABS: [&str; 5] = ["HOME", "AVATAR", "GAMES", "FRIENDS", "ROBUX"];
 const DISPLAY_FRIEND_COUNT: usize = 15;
@@ -387,6 +389,8 @@ pub struct Shell {
     /// standalone mode (PC Games = On) is set up
     pc_only_active: bool,
     games_scroll: f32,
+    /// v3 X hint: the grid or row under the focus, set by the pane each frame (title, games, back label)
+    v3_see_all: Option<(String, Vec<GameInfo>, &'static str)>,
     games_row_scroll: HashMap<usize, f32>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -547,6 +551,7 @@ impl Shell {
             tab_t0: 0.0,
             pc_only_active: false,
             games_scroll: 0.0,
+            v3_see_all: None,
             games_row_scroll: HashMap::new(),
             tx,
             rx,
@@ -2099,7 +2104,8 @@ impl Shell {
         // v3.0 (the scrapped 2023 Series X/S menu): icon pills instead of plain text
         let v3 = self.cfg.ui("Version") >= "v3.0";
         if v3 {
-            let mut px = sa.x;
+            // IconTabGroup: the first item starts 18 px in (9 padding + 9 half-gap), 11 px between items
+            let mut px = sa.x + 18.0;
             for i in 0..tab_names.len() {
                 if !shown.contains(&i) {
                     tab_rects[i] = Rect::new(px, sa.y + 64.0, 0.0, 52.0);
@@ -2108,9 +2114,9 @@ impl Shell {
             // laid out in display order, which is not the TABS order
             for &i in &shown {
                 let name = &tab_names[i];
-                let w = 70.0 + ui.measure(&name.to_uppercase(), Font::Bold, 28.0) + 18.0;
-                tab_rects[i] = Rect::new(px + 20.0, sa.y + 74.0, w, 54.0);
-                px += w + 36.0;
+                let w = 88.0 + ui.measure(&name.to_uppercase(), Font::Bold, V3_TAB_TEXT);
+                tab_rects[i] = Rect::new(px, sa.y + 74.0, w, 54.0);
+                px += w + 29.0;
             }
         }
         let mut tab_focused = None;
@@ -2194,6 +2200,7 @@ impl Shell {
         }
         let pane = Rect::new(sa.x, sa.y + PANE_Y + if v3 { 30.0 } else { 0.0 }, sa.w, 0.786 * 1001.0);
         let old = self.fade(ui, self.tab_t0);
+        self.v3_see_all = None;
         match self.tab {
             0 => self.home_pane(ui, audio, pane, blocked),
             1 => self.avatar_pane(ui, audio, pane, blocked),
@@ -2209,7 +2216,9 @@ impl Shell {
         }
 
         // HintActionView (X), bottom right
+        // v3: Settings and Search live in the corner and on Y; X is See All (Home, Games) or the party (Friends)
         let hint_x = match self.tab {
+            0 | 2 if v3 => None,
             0 => Some("SETTINGS"),
             2 if self.cfg.ui("Search") != "Off" || self.cfg.ui("Version") >= "v2.0" => Some("SEARCH"),
             3 => Some(if self.party.is_some() { "SHOW PARTY" } else { "START PARTY" }),
@@ -2224,6 +2233,14 @@ impl Shell {
                 self.keyboard_party = false;
                 self.push(ui, Screen::Search { query: String::new(), t0, symbols: false, shift: false, closing: None });
                 audio.play("OverlayOpen", 1.0);
+            }
+        }
+        if v3 {
+            if let Some((title, games, back)) = self.v3_see_all.clone() {
+                hint(ui, &glyph('X'), "SEE ALL");
+                if !blocked && input.has(Btn::X) {
+                    self.open_carousel(ui, audio, &title, back, games);
+                }
             }
         }
         if self.tab == 0 && !v3 {
@@ -2380,7 +2397,10 @@ impl Shell {
             let rects = [Rect::new(x0, ty, col_w, col_w), Rect::new(x0, ty + col_w + 7.0, 186.0, 186.0), Rect::new(x0 + col_w - 186.0, ty + col_w + 7.0, 186.0, 186.0)];
             for (k, r) in rects.iter().enumerate() {
                 let sel = id("homegrid", (gi * 100 + k) as u64);
-                self.game_tile(ui, sel, *r, games.get(k));
+                if self.game_tile(ui, sel, *r, games.get(k)) && !games.is_empty() {
+                    let name = ["Favorites", "Recently Played", if crate::pcgames::only() { "All Games" } else { "Featured" }][gi];
+                    self.v3_see_all = Some((name.to_string(), games.clone(), "HOME"));
+                }
                 if !blocked && ui.pressed(sel) {
                     open = games.get(k).map(|g| (g.universe_id, g.place_id));
                 }
@@ -3295,6 +3315,9 @@ impl Shell {
             (0..rows.len()).find_map(|r| (0..rows[r].1.len().min(60)).find(|k| id("gamesrow", (r as u64) << 8 | *k as u64) == f).map(|k| (r, k)))
         });
         let (fr, fc) = focused.unwrap_or((0, 0));
+        if focused.is_some() {
+            self.v3_see_all = Some((rows[fr].0.clone(), rows[fr].1.clone(), "GAMES"));
+        }
         let hero = rows.get(fr).and_then(|r| r.1.get(fc)).cloned();
         if let Some(g) = &hero {
             self.want_details(g.universe_id);
@@ -4412,17 +4435,23 @@ impl Shell {
     /// One v3.0 tab, measured from the reference recording: the open tab is a dark gray pill; the
     /// focused one gets a 3px white ring 9px outside it, with a brighter gradient travelling round.
     fn v3_pill(&self, ui: &mut Ui, i: usize, name: &str, r: Rect, selected: bool, focused: bool) {
-        // the recording: the ring is in within ~2 frames at 15 fps, the gray fill takes ~4
-        let (ring_a, fill_a) = v3_anim(i as u64, focused, selected || focused, ui.time);
+        // the recording: the ring is in within ~2 frames at 15 fps, the fill takes ~4
+        let (ring_a, fill_a) = v3_anim(i as u64, focused, selected, ui.time);
+        // IconTab: only the open tab is filled (white at 0.2); a focused tab that is not open shows the ring alone
         if fill_a > 0.01 {
-            ui.pill(r, [0.23, 0.24, 0.26], fill_a);
+            ui.pill(r, WHITE, 0.2 * fill_a);
+        }
+        // pressed state covers the whole 72 px item in Flint
+        if ui.pressed(id("tab", i as u64)) {
+            ui.pill(Rect::new(r.x - 9.0, r.y - 9.0, r.w + 18.0, r.h + 18.0), [57.0 / 255.0, 59.0 / 255.0, 61.0 / 255.0], 0.5);
         }
         if ring_a > 0.01 {
             let ring = Rect::new(r.x - 9.0, r.y - 9.0, r.w + 18.0, r.h + 18.0);
             v3_ring(ui, ring, ring_a);
         }
-        let col = if selected || focused { WHITE } else { [0.741, 0.745, 0.745] };
-        let ic = Rect::new(r.x + 20.0, r.y + (r.h - 36.0) * 0.5, 36.0, 36.0);
+        // the icons stay white; only the title dims when the tab is not open
+        let col = if selected || focused { WHITE } else { [189.0 / 255.0, 190.0 / 255.0, 190.0 / 255.0] };
+        let ic = Rect::new(r.x + 16.0, r.y + 5.0, 44.0, 44.0);
         let img = match i {
             0 => "rbxasset://glyphs/v3/home.png",
             1 => "rbxasset://glyphs/v3/person.png",
@@ -4430,8 +4459,8 @@ impl Shell {
             3 => "rbxasset://glyphs/v3/friends.png",
             _ => "rbxasset://textures/ui/Shell/Icons/ROBUXIconOutlined@1080.png",
         };
-        ui.image(img, ic, col, 1.0);
-        ui.label(&name.to_uppercase(), Font::Bold, 28.0, Rect::new(r.x + 70.0, r.y, r.w - 70.0, r.h), Align::Start, Align::Center, col, 1.0);
+        ui.image(img, ic, WHITE, 1.0);
+        ui.label(&name.to_uppercase(), Font::Bold, V3_TAB_TEXT, Rect::new(r.x + 72.0, r.y, r.w - 72.0, r.h), Align::Start, Align::Center, col, 1.0);
     }
 
     /// v3.0 top-right cluster: search, Robux, settings and the account age label.
@@ -4446,11 +4475,14 @@ impl Shell {
             let r = Rect::new(cx - 43.0, cy - 27.0, 86.0, 54.0);
             let sel = id("corner", *k as u64);
             let f = ui.selectable(sel, r);
+            // GlobalNavOption: the pointer alone tints the button; the gamepad focus is the ring on the button itself
+            if ui.hover_id == Some(sel) && !f {
+                ui.pill(r, WHITE, 0.1);
+            }
             if f {
-                ui.pill(r, [0.23, 0.24, 0.26], 1.0);
-                let (ring_a, _) = v3_anim(100 + *k as u64, true, true, ui.time);
-                v3_ring(ui, Rect::new(r.x - 9.0, r.y - 9.0, r.w + 18.0, r.h + 18.0), ring_a);
-                ui.label(label, Font::Regular, 24.0, Rect::new(cx - 100.0, cy + 46.0, 200.0, 32.0), Align::Center, Align::Center, WHITE, 1.0);
+                let (ring_a, _) = v3_anim(100 + *k as u64, true, false, ui.time);
+                v3_ring(ui, r, ring_a);
+                ui.label(&s::word(label), Font::Regular, 28.8, Rect::new(cx - 150.0, cy + 46.0, 300.0, 32.0), Align::Center, Align::Center, [189.0 / 255.0, 190.0 / 255.0, 190.0 / 255.0], 1.0);
             }
             let ic = Rect::new(cx - 21.0, cy - 21.0, 42.0, 42.0);
             match k {
@@ -6274,6 +6306,8 @@ fn hex_rgb(hex: &str) -> [f32; 3] {
 /// Clicking a hint presses the button its glyph shows.
 fn hint_click(ui: &mut Ui, img: &str, r: Rect) {
     let b = match img.strip_suffix("Button.png").and_then(|s| s.chars().last()) {
+        None if img.ends_with("SelectButtonDark.png") => Btn::View,
+        None if img.ends_with("R3ButtonDark.png") => Btn::RS,
         Some('X') => Btn::X,
         Some('Y') => Btn::Y,
         Some('A') => Btn::A,
@@ -6346,26 +6380,41 @@ fn draw_v3_hints(ui: &mut Ui) {
     // two hints with the same words (Search on Y and on X) read as a glitch
     let mut seen = Vec::new();
     items.retain(|(_, t)| if seen.contains(t) { false } else { seen.push(t.clone()); true });
-    let size = 24.0;
-    let widths: Vec<f32> = items.iter().map(|(_, t)| 34.0 + 12.0 + ui.measure(t, Font::Regular, size)).collect();
-    let total: f32 = widths.iter().sum::<f32>() + 28.0 * (items.len() as f32 - 1.0) + 44.0;
+    // ContextBar: a 52 px pill, 16 px padding, 24 px between items, 36 px key art, 8 px to the label
+    let size = 18.0;
+    let widths: Vec<f32> = items.iter().map(|(img, t)| hint_glyph_w(img) + 8.0 + ui.measure(t, Font::Semibold, size)).collect();
+    let total: f32 = widths.iter().sum::<f32>() + 24.0 * (items.len() as f32 - 1.0) + 32.0;
     let r = Rect::new((1920.0 - total) * 0.5, SAFE.y + SAFE.h - 22.0 - 52.0, total, 52.0);
-    ui.pill(r, [0.03, 0.03, 0.04], 0.8);
-    let mut x = r.x + 22.0;
+    ui.pill(r, [17.0 / 255.0, 18.0 / 255.0, 20.0 / 255.0], 0.8);
+    let mut x = r.x + 16.0;
     for ((img, text), w) in items.iter().zip(widths) {
-        let disc = Rect::new(x, r.y + 9.0, 34.0, 34.0);
+        let gw = hint_glyph_w(img);
+        let key = Rect::new(x, r.y + 8.0, gw, 36.0);
         match letter(img) {
+            Some(c) if img.contains("Shell/ButtonIcons") => {
+                // the UIBlox key art the console menu uses
+                ui.image(&format!("rbxasset://glyphs/v3/key{c}.png"), key, WHITE, 1.0);
+            }
             Some(c) => {
-                ui.pill(disc, WHITE, 1.0);
-                ui.label(&c.to_string(), Font::Bold, 22.0, disc, Align::Center, Align::Center, [0.1, 0.1, 0.12], 1.0);
+                ui.pill(key, WHITE, 1.0);
+                ui.label(&c.to_string(), Font::Bold, 22.0, key, Align::Center, Align::Center, [0.1, 0.1, 0.12], 1.0);
             }
             None => {
-                ui.image(img, disc, WHITE, 1.0);
+                ui.image(img, key, WHITE, 1.0);
             }
         }
-        ui.label(text, Font::Regular, size, Rect::new(x + 46.0, r.y, w, r.h), Align::Start, Align::Center, WHITE, 1.0);
+        ui.label(text, Font::Semibold, size, Rect::new(x + gw + 8.0, r.y, w, r.h), Align::Start, Align::Center, WHITE, 1.0);
         hint_click(ui, img, Rect::new(x, r.y, w, r.h));
-        x += w + 28.0;
+        x += w + 24.0;
+    }
+}
+
+/// Width of a hint glyph drawn 36 px high; the View and R3 art keeps its own aspect.
+fn hint_glyph_w(img: &str) -> f32 {
+    if img.ends_with("R3ButtonDark.png") {
+        37.0
+    } else {
+        36.0
     }
 }
 

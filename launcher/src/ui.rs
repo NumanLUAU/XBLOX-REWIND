@@ -67,6 +67,7 @@ pub enum Font {
     Light = 1,
     Bold = 2,
     Italic = 3,
+    Semibold = 4,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,7 +120,7 @@ pub struct Fonts {
 
 impl Fonts {
     pub fn new(content: &crate::assets::Content) -> Self {
-        let files = ["SourceSansPro-Regular.ttf", "SourceSansPro-Light.ttf", "SourceSansPro-Bold.ttf", "SourceSansPro-It.ttf"];
+        let files = ["SourceSansPro-Regular.ttf", "SourceSansPro-Light.ttf", "SourceSansPro-Bold.ttf", "SourceSansPro-It.ttf", "SourceSansPro-Semibold.ttf"];
         let fonts = files
             .iter()
             .map(|f| {
