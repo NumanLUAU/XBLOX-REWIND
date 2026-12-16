@@ -163,10 +163,19 @@ impl Config {
         Self::path().exists()
     }
     pub fn load() -> Self {
-        std::fs::read(Self::path())
+        let mut cfg: Config = std::fs::read(Self::path())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // test runs pin options without touching the shared settings file: XBOX_UI_OVERRIDE="Version=v3.0;Lighting=After 2020"
+        if let Ok(o) = std::env::var("XBOX_UI_OVERRIDE") {
+            for kv in o.split(';') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    cfg.ui.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+        }
+        cfg
     }
     pub fn save(&self) {
         if let Ok(s) = serde_json::to_vec_pretty(self) {

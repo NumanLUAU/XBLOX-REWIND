@@ -211,6 +211,34 @@ const SPINNER: &str = "rbxasset://textures/ui/Shell/Icons/LoadingSpinner@1080.pn
 // AppContainer: ActionSafe (64,32) then TitleSafe inset
 const SAFE: Rect = Rect::new(64.0 + 36.0, 32.0 + 7.5, 1920.0 - 128.0 - 72.0, 1080.0 - 64.0 - 15.0);
 const PANE_Y: f32 = 0.214 * 1001.0;
+
+/// Two-value tween (position and size, or a value and a spare) that restarts from the
+/// current value whenever its target changes: the 0.2 s Quad Out of CarouselView.
+#[derive(Clone, Copy)]
+struct Tw {
+    from: (f32, f32),
+    to: (f32, f32),
+    t0: f32,
+}
+
+impl Tw {
+    fn new(a: f32, b: f32, now: f32) -> Tw {
+        Tw { from: (a, b), to: (a, b), t0: now - 1.0 }
+    }
+
+    fn at(&self, now: f32) -> (f32, f32) {
+        let k = ease_out_quad((now - self.t0) / 0.2);
+        (self.from.0 + (self.to.0 - self.from.0) * k, self.from.1 + (self.to.1 - self.from.1) * k)
+    }
+
+    fn aim(&mut self, a: f32, b: f32, now: f32) {
+        if (a - self.to.0).abs() > 0.01 || (b - self.to.1).abs() > 0.01 {
+            self.from = self.at(now);
+            self.to = (a, b);
+            self.t0 = now;
+        }
+    }
+}
 const TAB_Y: f32 = 0.132 * 1001.0;
 // kept at the recorded caps size: the 32.4 title-case size from the code is not applied while labels stay uppercase
 const V3_TAB_TEXT: f32 = 28.0;
@@ -392,6 +420,13 @@ pub struct Shell {
     /// v3 X hint: the grid or row under the focus, set by the pane each frame (title, games, back label)
     v3_see_all: Option<(String, Vec<GameInfo>, &'static str)>,
     games_row_scroll: HashMap<usize, f32>,
+    /// v3 Games rows: remembered focus column per row, per-tile (x, size) and per-row alpha tweens
+    games_row_fc: HashMap<usize, usize>,
+    games_tw: HashMap<(usize, usize), Tw>,
+    games_dim: HashMap<usize, Tw>,
+    games_scroll_tw: Option<Tw>,
+    /// universe shown in the Games hero and when it took over, for the thumbnail cycle
+    games_hero: (u64, f32),
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     pub cfg: Config,
@@ -553,6 +588,11 @@ impl Shell {
             games_scroll: 0.0,
             v3_see_all: None,
             games_row_scroll: HashMap::new(),
+            games_row_fc: HashMap::new(),
+            games_tw: HashMap::new(),
+            games_dim: HashMap::new(),
+            games_scroll_tw: None,
+            games_hero: (0, 0.0),
             tx,
             rx,
             remember: cfg.remember_cookie,
@@ -2282,6 +2322,12 @@ impl Shell {
     }
 
     fn game_tile(&mut self, ui: &mut Ui, sel: u64, r: Rect, g: Option<&GameInfo>) -> bool {
+        self.game_tile_ex(ui, sel, r, g, true, true)
+    }
+
+    /// `popup` is off for carousel tiles (GameCarouselItem has no PopupText) and `frame` off
+    /// where the caller draws one static selection box instead.
+    fn game_tile_ex(&mut self, ui: &mut Ui, sel: u64, r: Rect, g: Option<&GameInfo>, popup: bool, frame: bool) -> bool {
         let focused = ui.selectable(sel, r);
         ui.rect(r, [0.0, 0.0, 0.0], 1.0);
         match g {
@@ -2293,14 +2339,16 @@ impl Shell {
                     let k = (r.w * 0.44).min(102.0);
                     ui.image("rbxasset://textures/ui/Shell/Icons/NoGameImageIcon.png", Rect::new(r.x + (r.w - k) * 0.5, r.y + (r.h - k) * 0.5, k, k), WHITE, 1.0);
                 }
-                popup_text(ui, sel, r, &g.name);
+                if popup {
+                    popup_text(ui, sel, r, &g.name);
+                }
             }
             None => {
                 ui.rect(r, GREY_BUTTON, 1.0);
                 ui.image("rbxasset://textures/ui/Shell/Icons/GamePlusIcon.png", Rect::new(r.x + r.w * 0.5 - 51.0, r.y + r.h * 0.5 - 51.0, 102.0, 102.0), WHITE, 1.0);
             }
         }
-        if focused {
+        if focused && frame {
             ui.selection_box(r, 7.0);
         }
         focused
@@ -3305,95 +3353,148 @@ impl Shell {
 
     // >> games pane
 
-    /// v3.0 Games tab (measured from the recording): the focused game's title, rating, creator,
-    /// age and description sit over the rows, with its picture at the right. The rows scroll
-    /// underneath so the focused one always takes the first slot.
+    /// v3.0 Games tab (Shell.GamesView / GameCarouselItem): the focused game's title, rating,
+    /// creator, age and description sit over the rows, with its picture at the right. The
+    /// focused row takes the first slot, its focused tile is pinned at the strip start and grown
+    /// to 232 px, rows above fade out and rows below dim to half.
     fn games_v3(&mut self, ui: &mut Ui, audio: &mut Audio, rows: Vec<(String, Vec<GameInfo>)>, blocked: bool) {
-        let x0 = SAFE.x + 4.0;
-        let (tile, gap, pitch_y) = (194.0, 20.0, 298.0);
+        const TILE_N: f32 = 232.0 * 0.86;
+        const TILE_F: f32 = 232.0;
+        const GAP: f32 = 20.0;
+        const PITCH_Y: f32 = 300.0;
+        const ROWS_TOP: f32 = 553.7;
+        let x0 = SAFE.x;
+        let now = ui.time;
         let focused = ui.focus.and_then(|f| {
             (0..rows.len()).find_map(|r| (0..rows[r].1.len().min(60)).find(|k| id("gamesrow", (r as u64) << 8 | *k as u64) == f).map(|k| (r, k)))
         });
         let (fr, fc) = focused.unwrap_or((0, 0));
-        if focused.is_some() {
-            self.v3_see_all = Some((rows[fr].0.clone(), rows[fr].1.clone(), "GAMES"));
+        if let Some((r, c)) = focused {
+            self.v3_see_all = Some((rows[r].0.clone(), rows[r].1.clone(), "GAMES"));
+            self.games_row_fc.insert(r, c);
         }
         let hero = rows.get(fr).and_then(|r| r.1.get(fc)).cloned();
         if let Some(g) = &hero {
             self.want_details(g.universe_id);
+            if self.games_hero.0 != g.universe_id {
+                self.games_hero = (g.universe_id, now);
+            }
         }
         // hero
         if let Some(g) = &hero {
             let d = self.details.get(&g.universe_id).cloned();
-            if let Some(shot) = d.as_ref().and_then(|d| d.screenshots.first()).cloned() {
-                let pr = Rect::new(1197.0, 225.0, 596.0, 320.0);
-                ui.image_cover(&shot, pr, 0.55);
+            if let Some(d) = d.as_ref().filter(|d| !d.screenshots.is_empty()) {
+                // GameImageContainer: one thumbnail every 4 s with a 1 s cross fade
+                let pr = Rect::new(1194.0, 225.7, 596.0, 324.0);
+                let n = d.screenshots.len();
+                let p = (now - self.games_hero.1).max(0.0);
+                let slot = if n > 1 { (p / 4.0) as usize } else { 0 };
+                let into = p - slot as f32 * 4.0;
+                if slot > 0 && into < 1.0 {
+                    ui.image_cover(&d.screenshots[(slot - 1) % n], pr, 1.0);
+                    ui.image_cover(&d.screenshots[slot % n], pr, into);
+                } else {
+                    ui.image_cover(&d.screenshots[slot % n], pr, 1.0);
+                }
             }
-            let title = ui.fit(&g.name, Font::Regular, 46.0, 1000.0);
-            ui.label(&title, Font::Regular, 46.0, Rect::new(x0, 272.0, 1000.0, 64.0), Align::Start, Align::Center, WHITE, 1.0);
-            // thumbs-up, segmented rating bar, thumbs-down
+            let title = ui.fit(&g.name, Font::Regular, 46.0, 900.0);
+            ui.label(&title, Font::Regular, 46.0, Rect::new(x0, 271.7, 900.0, 64.0), Align::Start, Align::Center, WHITE, 1.0);
+            // GameDetailsStrip: 24 px between the vote group, creator and age, centred on one line
+            let cy = 368.7 + 19.0;
             let (up, down) = d.as_ref().map(|d| (d.up_votes, d.down_votes)).unwrap_or((g.up_votes, g.down_votes));
-            let ratio = if up + down > 0 { up as f32 / (up + down) as f32 } else { 0.0 };
-            ui.image("rbxasset://glyphs/v3/thumbup.png", Rect::new(x0, 366.0, 30.0, 30.0), [0.2, 0.85, 0.45], 1.0);
-            let seg = 5usize;
-            for k in 0..seg {
-                let fill = (ratio * seg as f32 - k as f32).clamp(0.0, 1.0);
-                let r = Rect::new(x0 + 40.0 + k as f32 * 41.0, 374.0, 38.0, 16.0);
-                ui.rect(r, [0.8, 0.3, 0.3], if up + down > 0 { 0.9 } else { 0.25 });
-                if fill > 0.0 {
-                    ui.rect(Rect::new(r.x, r.y, r.w * fill, r.h), [0.1, 0.78, 0.4], 1.0);
-                }
+            let votes = up + down > 0;
+            let ratio = if votes { (up as f32 / (up + down) as f32 * 10.0).round() / 10.0 } else { 0.0 };
+            ui.image("rbxasset://glyphs/v3/thumbup.png", Rect::new(x0, cy - 14.0, 28.0, 28.0), [0.2, 0.85, 0.45], 1.0);
+            let bar = Rect::new(x0 + 28.0 + 12.0, cy - 8.0, 203.0, 16.0);
+            let bar_img = "rbxasset://textures/ui/Shell/Icons/RatingBar@1080.png";
+            ui.image(bar_img, bar, if votes { [0.8, 0.3, 0.3] } else { [127.0 / 255.0; 3] }, 1.0);
+            if votes && ratio > 0.0 {
+                ui.push_clip(Rect::new(bar.x, bar.y, bar.w * ratio, bar.h));
+                ui.image(bar_img, bar, [0.1, 0.78, 0.4], 1.0);
+                ui.pop_clip();
             }
-            ui.image("rbxasset://glyphs/v3/thumbdown.png", Rect::new(x0 + 40.0 + 5.0 * 41.0 + 8.0, 370.0, 30.0, 30.0), [0.85, 0.3, 0.35], 1.0);
-            let mut mx = x0 + 330.0;
-            ui.rect(Rect::new(mx, 381.0, 8.0, 8.0), WHITE, 1.0);
-            mx += 36.0;
+            ui.image("rbxasset://glyphs/v3/thumbdown.png", Rect::new(bar.x + 203.0 + 12.0, cy - 15.0, 28.0, 30.0), [0.85, 0.3, 0.35], 1.0);
+            let dot = "rbxasset://textures/ui/Shell/Icons/SeparatorDot@1080.png";
+            let mut mx = x0 + 283.0 + 24.0;
+            ui.image(dot, Rect::new(mx, cy - 5.0, 10.0, 10.0), WHITE, 1.0);
+            mx += 10.0 + 24.0;
             if let Some(d) = &d {
+                // a PC library entry has no Roblox creator, so it keeps the name without the logo
                 if !d.pc {
-                    ui.image("rbxasset://textures/ui/Shell/Icons/RobloxIcon24.png", Rect::new(mx, 368.0, 24.0, 24.0), WHITE, 1.0);
-                    mx += 32.0;
+                    ui.image("rbxasset://textures/ui/Shell/Icons/RobloxIcon24.png", Rect::new(mx, cy - 12.0, 24.0, 24.0), WHITE, 1.0);
+                    mx += 24.0 + 12.0;
                 }
-                let by = ui.fit(&d.creator, Font::Regular, 26.0, 360.0);
-                ui.label(&by, Font::Regular, 26.0, Rect::new(mx, 362.0, 360.0, 36.0), Align::Start, Align::Center, WHITE, 1.0);
-                mx += ui.measure(&by, Font::Regular, 26.0) + 28.0;
+                let by = ui.fit(&d.creator, Font::Regular, 32.0, 360.0);
+                ui.label(&by, Font::Regular, 32.0, Rect::new(mx, cy - 20.0, 360.0, 40.0), Align::Start, Align::Center, WHITE, 1.0);
+                mx += ui.measure(&by, Font::Regular, 32.0) + 24.0;
                 if let Some(age) = &d.age_rating {
-                    ui.rect(Rect::new(mx, 381.0, 8.0, 8.0), WHITE, 1.0);
-                    ui.label(age, Font::Regular, 26.0, Rect::new(mx + 24.0, 362.0, 200.0, 36.0), Align::Start, Align::Center, WHITE, 1.0);
+                    ui.image(dot, Rect::new(mx, cy - 5.0, 10.0, 10.0), WHITE, 1.0);
+                    ui.label(age, Font::Regular, 32.0, Rect::new(mx + 10.0 + 24.0, cy - 20.0, 200.0, 40.0), Align::Start, Align::Center, WHITE, 1.0);
                 }
-                ui.paragraph(&d.description, Font::Light, 24.0, Rect::new(x0, 404.0, 920.0, 64.0), [0.86, 0.88, 0.9], 1.0, 2);
+                ui.paragraph(&d.description, Font::Light, 32.0, Rect::new(x0, 409.7, 900.0, 92.0), LIGHT_GREY_TEXT, 1.0, 2);
             }
         }
-        // rows, the focused one in the first slot
-        let target = fr as f32 * pitch_y;
-        self.games_scroll += (target - self.games_scroll) * 0.2;
-        ui.push_clip(Rect::new(0.0, 540.0, 1920.0, 540.0));
+        // rows, the focused one in the first slot; every move is a 0.2 s Quad Out tween
+        let mut sc = self.games_scroll_tw.take().unwrap_or(Tw::new(0.0, 0.0, now));
+        sc.aim(fr as f32 * PITCH_Y, 0.0, now);
+        let scroll = sc.at(now).0;
+        self.games_scroll_tw = Some(sc);
+        self.games_scroll = scroll;
+        ui.push_clip(Rect::new(-10.0, ROWS_TOP, 1730.0, 500.0));
         let mut open = None;
+        let a0 = ui.alpha;
         for (ri, (title, games)) in rows.iter().enumerate() {
-            let y = 618.0 + ri as f32 * pitch_y - self.games_scroll;
-            if y < 520.0 - pitch_y || y > 1100.0 {
+            let rt = ROWS_TOP + ri as f32 * PITCH_Y - scroll;
+            if rt < ROWS_TOP - PITCH_Y * 1.5 || rt > 1100.0 {
                 continue;
             }
-            ui.label(title, Font::Regular, 28.0, Rect::new(x0 + 2.0, y - 52.0, 900.0, 40.0), Align::Start, Align::Center, WHITE, 1.0);
-            let n = games.len().min(60);
-            let scroll = self.games_row_scroll.entry(ri).or_insert(0.0);
-            if ri == fr {
-                let left = fc as f32 * (tile + gap);
-                let visible = 1920.0 - x0 - tile - 60.0;
-                let t = if left - *scroll > visible { left - visible } else if left < *scroll { left } else { *scroll };
-                *scroll += (t - *scroll) * 0.25;
+            let row_focused = focused.map(|f| f.0) == Some(ri);
+            let dim = match focused {
+                Some((f, _)) if ri < f => 0.0,
+                Some((f, _)) if ri > f => 0.5,
+                _ => 1.0,
+            };
+            let mut dt = self.games_dim.remove(&ri).unwrap_or(Tw::new(dim, 0.0, now));
+            dt.aim(dim, 0.0, now);
+            let alpha = dt.at(now).0;
+            self.games_dim.insert(ri, dt);
+            ui.alpha = a0 * alpha;
+            if alpha > 0.01 {
+                ui.label(title, Font::Regular, 36.0, Rect::new(x0 + 2.0, rt + 2.0, 900.0, 40.0), Align::Start, Align::Center, WHITE, 1.0);
             }
-            let sx = *scroll;
+            let n = games.len().min(60);
+            let pin = if row_focused { fc } else { self.games_row_fc.get(&ri).copied().unwrap_or(0).min(n.saturating_sub(1)) };
             for (k, g) in games.iter().take(n).enumerate() {
-                let r = Rect::new(x0 + k as f32 * (tile + gap) - sx, y, tile, tile);
-                if r.x > 1960.0 || r.x + r.w < -40.0 {
+                // getItemLayoutPosition: the pinned item sits at the strip start, the ones before it peek out to the left
+                let tx = if k < pin {
+                    -((pin - k) as f32) * (TILE_N + GAP)
+                } else if k == pin {
+                    0.0
+                } else if row_focused {
+                    TILE_F + GAP + (k - pin - 1) as f32 * (TILE_N + GAP)
+                } else {
+                    (k - pin) as f32 * (TILE_N + GAP)
+                };
+                let ts = if row_focused && k == pin { TILE_F } else { TILE_N };
+                let mut tw = self.games_tw.remove(&(ri, k)).unwrap_or(Tw::new(tx, ts, now));
+                tw.aim(tx, ts, now);
+                let (cx, size) = tw.at(now);
+                self.games_tw.insert((ri, k), tw);
+                let r = Rect::new(x0 + cx, rt + 50.0 + (TILE_F - size) * 0.5, size, size);
+                if r.x > 1960.0 || r.x + r.w < -300.0 {
                     continue;
                 }
                 let sel = id("gamesrow", (ri as u64) << 8 | k as u64);
-                self.game_tile(ui, sel, r, Some(g));
+                self.game_tile_ex(ui, sel, r, Some(g), false, false);
                 if !blocked && ui.pressed(sel) {
                     open = Some((g.universe_id, g.place_id));
                 }
             }
+            ui.alpha = a0;
+        }
+        if focused.is_some() {
+            // StaticSelectionImage: one box that never moves, the tiles slide under it
+            ui.selection_box(Rect::new(x0, ROWS_TOP + 50.0, TILE_F, TILE_F), 7.0);
         }
         ui.pop_clip();
         let want: Vec<u64> = rows.iter().flat_map(|r| r.1.iter().take(60).map(|g| g.universe_id)).collect();
@@ -5985,11 +6086,12 @@ fn popup_text(ui: &mut Ui, sel: u64, r: Rect, text: &str) {
     const VPAD: f32 = 12.0;
     const HPAD: f32 = 18.0;
     const BORDER: f32 = 7.0;
-    let size = (r.h * 0.11).clamp(20.0, 30.0);
-    let lines = ui.wrap(text, Font::Light, size, r.w - BORDER - HPAD - 4.0);
+    // GlobalSettings.TitleSize; the 184 px sort tiles wrap to two or three lines, as in the source
+    let size = TITLE;
+    let lines = ui.wrap(text, Font::Light, size, r.w - BORDER - HPAD);
     let tw = lines.iter().map(|l| ui.measure(l, Font::Light, size)).fold(0.0, f32::max);
-    let th = (lines.len() as f32 * size * 1.1).min(r.h * 0.75 - VPAD);
-    let (w, h) = (tw + HPAD + BORDER, th + VPAD + BORDER);
+    let th = lines.len() as f32 * size * 1.1;
+    let (w, h) = (tw + HPAD + BORDER, (th + VPAD).min(r.h * 0.75) + BORDER);
     let y = (r.y + r.h + 5.0) + (-h - 5.0) * k;
     ui.push_clip(r);
     let bg = Rect::new(r.x, y, w.min(r.w), h);
