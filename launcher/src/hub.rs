@@ -112,18 +112,6 @@ pub const SETTINGS: &[Setting] = &[
         info: &["The old, original robux icon and branding prior to 2019.", "The current robux icon and branding since 2019."],
     },
     Setting {
-        name: "Renders",
-        description: "Where avatar pictures come from. Local draws them on this PC with the thumbnail scripts of that year.",
-        default: "Current",
-        options: &["2016", "2018", "2021", "Current"],
-        info: &[
-            "Drawn locally with the 2016 Avatar thumbnail script: full body, arms down, no animation.",
-            "Drawn locally with the 2018 Avatar thumbnail script: full body, arms down, no animation.",
-            "Drawn locally with the 2021 Avatar_R15_Action script: full body in the action pose.",
-            "Downloaded from the Roblox thumbnail API.",
-        ],
-    },
-    Setting {
         name: "Loading Screen",
         description: "Changes the loading screen for joining games.",
         default: "2015",

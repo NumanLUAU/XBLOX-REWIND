@@ -2862,10 +2862,15 @@ impl Shell {
         let w2 = ICON + 16.0 + ui.measure(full_text, Font::Regular, ED_TEXT);
         let x1 = 960.0 - (w1 + 60.0 + w2) * 0.5;
         let x2 = x1 + w1 + 60.0;
-        ui.image(CIRCLE_IMG, Rect::new(x1 + 3.0, hy + 3.0, ICON - 6.0, ICON - 6.0), [0.08, 0.08, 0.09], 0.85);
-        ui.image(VIEW_IMG, Rect::new(x1, hy, ICON, ICON), WHITE, 1.0);
+        let old_icons = matches!(self.cfg.ui("Avatar Editor"), "2017" | "2018" | "2019");
+        if old_icons {
+            ui.image("rbxasset://textures/ui/Shell/ButtonIcons/SelectButtonDark.png", Rect::new(x1, hy, ICON, ICON), WHITE, 1.0);
+        } else {
+            ui.image(CIRCLE_IMG, Rect::new(x1 + 3.0, hy + 3.0, ICON - 6.0, ICON - 6.0), [0.08, 0.08, 0.09], 0.85);
+            ui.image(VIEW_IMG, Rect::new(x1, hy, ICON, ICON), WHITE, 1.0);
+        }
         ui.label(switch_text, Font::Regular, ED_TEXT, Rect::new(x1 + ICON + 16.0, hy, w1, ICON), Align::Start, Align::Center, WHITE, 1.0);
-        ui.image(RS_IMG, Rect::new(x2, hy, ICON, ICON), WHITE, 1.0);
+        ui.image(if old_icons { "rbxasset://textures/ui/Shell/ButtonIcons/R3ButtonDark.png" } else { RS_IMG }, Rect::new(x2, hy, ICON, ICON), WHITE, 1.0);
         ui.label(full_text, Font::Regular, ED_TEXT, Rect::new(x2 + ICON + 16.0, hy, w2, ICON), Align::Start, Align::Center, WHITE, 1.0);
         let clicked_in = |r: Rect| input.clicked && ui.mouse.map(|m| r.contains(m)).unwrap_or(false);
         let switch_clicked = clicked_in(Rect::new(x1, hy, w1, ICON));
@@ -3186,9 +3191,7 @@ impl Shell {
         let glow_a = 0.8 * if self.avatar_fade.1.is_some() { ease_in_out_quad(fade_k) } else { 1.0 };
         ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowBase.png", img.center(), Vec2::new(1015.0, 1002.0) * k, (t * 2.0 * 6.0).to_radians(), glow_a);
         ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowTop.png", img.center(), Vec2::new(1026.0, 1009.0) * k, (t * -0.5 * 6.0).to_radians(), glow_a);
-        if self.avatar3d && self.cfg.ui("Renders") != "Current" {
-            ui.image("avatar3d://self", img, WHITE, 1.0);
-        } else {
+        {
             match self.avatar_full.clone() {
                 Some(u) if !u.is_empty() => {
                     // CrossfadeAvatarImage: old render fades out while the new one fades in (0.75s)
