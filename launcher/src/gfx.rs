@@ -5,6 +5,7 @@
 //! wgpu renderer: shadow map, HDR scene pass, post (BlurEffect/ColorCorrection/bloom), UI.
 
 // >> imports
+use crate::lightgrid;
 use crate::mesh::{self, MeshData, Vertex};
 use crate::rbxl::CFrame;
 use crate::scene::{self, LightKind, MeshKey, Scene};
@@ -22,6 +23,10 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MSAA: u32 = 4;
 const SHADOW_SIZE: u32 = 2048;
 const MAX_LIGHTS: usize = 48;
+/// 2018 glow constants (CB1[5].xy bright pass, CB1[4].y strength): not in the shader packs, tuned by eye
+const GLOW_K0: f32 = 0.5;
+const GLOW_K1: f32 = 24.0;
+const GLOW_STRENGTH: f32 = 1.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -44,6 +49,15 @@ struct Globals {
     shift_bottom: [f32; 4],
     fog_color: [f32; 4],
     fog: [f32; 4],
+    /// x: 1 = real 2018 lighting model, y: sun shadow strength
+    era: [f32; 4],
+    lamp0: [f32; 4],
+    lamp1: [f32; 4],
+    view_dir: [f32; 4],
+    /// light grid: world -> texture coordinates are `pos * scale + offset`, outside uses `border`
+    grid_scale: [f32; 4],
+    grid_offset: [f32; 4],
+    grid_border: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
 }
 
@@ -81,7 +95,7 @@ struct PostParams {
     dir: [f32; 2],
     sigma: f32,
     threshold: f32,
-    _p: [f32; 2],
+    glow: [f32; 2],
 }
 
 #[repr(C)]
@@ -178,6 +192,8 @@ pub struct Gfx {
     /// no back-face culling: the avatar, so the inside of hats, hair and sleeves shows
     scene_opaque_double: wgpu::RenderPipeline,
     scene_transparent_double: wgpu::RenderPipeline,
+    scene_neon: wgpu::RenderPipeline,
+    scene_neon_double: wgpu::RenderPipeline,
     shadow_pipe: wgpu::RenderPipeline,
     shadow_bg: wgpu::BindGroup,
     quad_alpha: wgpu::RenderPipeline,
@@ -206,6 +222,8 @@ pub struct Gfx {
     comp_layout: wgpu::BindGroupLayout,
     down_pipe: wgpu::RenderPipeline,
     blur_pipe: wgpu::RenderPipeline,
+    glow_down_pipe: wgpu::RenderPipeline,
+    blur4_pipe: wgpu::RenderPipeline,
     comp_pipe: wgpu::RenderPipeline,
     cc_buf: wgpu::Buffer,
     post_bufs: Vec<wgpu::Buffer>,
@@ -218,6 +236,10 @@ pub struct Gfx {
     ui_vb: wgpu::Buffer,
 
     pub shadows: bool,
+    /// Configure > Lighting "Before 2020": the 2018 engine's lighting model and glow
+    pub lighting18: bool,
+    grid_tex: wgpu::Texture,
+    grid_state: Option<(lightgrid::GridKey, Vec3)>,
     pub capture: Option<std::path::PathBuf>,
     avatar: AvatarPass,
     /// ui_textures index of the avatar render
@@ -364,6 +386,8 @@ impl Gfx {
                 uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 tex_entry(1, wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2),
                 sampler_entry(2, wgpu::SamplerBindingType::Comparison),
+                tex_entry(3, FLOAT, wgpu::TextureViewDimension::D3),
+                sampler_entry(4, wgpu::SamplerBindingType::Filtering),
             ],
         });
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -372,6 +396,28 @@ impl Gfx {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // the voxel light grid (x, z, y), and a 1x1x1 stand-in for passes that have none
+        let grid_texture = |dims: [u32; 3], data: &[u8]| {
+            device.create_texture_with_data(
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("light grid"),
+                    size: wgpu::Extent3d { width: dims[0], height: dims[2], depth_or_array_layers: dims[1] },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                Default::default(),
+                data,
+            )
+        };
+        let grid_dims = lightgrid::DIMS;
+        let grid_tex = grid_texture(grid_dims, &vec![0u8; (grid_dims[0] * grid_dims[1] * grid_dims[2] * 4) as usize]);
+        let grid_view = grid_tex.create_view(&Default::default());
+        let grid_none_view = grid_texture([1, 1, 1], &[0, 0, 0, 255]).create_view(&Default::default());
         let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &globals_layout,
@@ -379,6 +425,8 @@ impl Gfx {
                 wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&shadow_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shadow_smp) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&grid_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&linear_clamp) },
             ],
         });
 
@@ -445,6 +493,13 @@ impl Gfx {
         let scene_transparent = mk_scene(Some(wgpu::BlendState::ALPHA_BLENDING), false, Some(wgpu::Face::Back));
         let scene_opaque_double = mk_scene(None, true, None);
         let scene_transparent_double = mk_scene(Some(wgpu::BlendState::ALPHA_BLENDING), false, None);
+        // translucent Neon: colour blends normally, the glow mask in alpha keeps (1 - coverage) per layer
+        let neon_blend = wgpu::BlendState {
+            color: wgpu::BlendState::ALPHA_BLENDING.color,
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+        };
+        let scene_neon = mk_scene(Some(neon_blend), false, Some(wgpu::Face::Back));
+        let scene_neon_double = mk_scene(Some(neon_blend), false, None);
 
         let shadow_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -602,6 +657,8 @@ impl Gfx {
         };
         let down_pipe = mk_post(&post_pl, "fs_down", HDR);
         let blur_pipe = mk_post(&post_pl, "fs_blur", HDR);
+        let glow_down_pipe = mk_post(&post_pl, "fs_glow_down", HDR);
+        let blur4_pipe = mk_post(&post_pl, "fs_blur4", HDR);
         let comp_pipe = mk_post(&comp_pl, "fs_composite", config.format);
         let cc_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cc"),
@@ -685,6 +742,8 @@ impl Gfx {
                     wgpu::BindGroupEntry { binding: 0, resource: avatar_globals.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&shadow_view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shadow_smp) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&grid_none_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&linear_clamp) },
                 ],
             }),
             globals_buf: avatar_globals,
@@ -715,6 +774,8 @@ impl Gfx {
             scene_transparent,
             scene_opaque_double,
             scene_transparent_double,
+            scene_neon,
+            scene_neon_double,
             shadow_pipe,
             shadow_bg: shadow_globals_bg,
             quad_alpha,
@@ -733,6 +794,8 @@ impl Gfx {
             comp_layout,
             down_pipe,
             blur_pipe,
+            glow_down_pipe,
+            blur4_pipe,
             comp_pipe,
             cc_buf,
             post_bufs,
@@ -743,6 +806,9 @@ impl Gfx {
             ui_textures: Vec::new(),
             ui_vb,
             shadows: true,
+            lighting18: true,
+            grid_tex,
+            grid_state: None,
             capture: None,
             avatar,
             avatar_ui: 0,
@@ -1114,6 +1180,31 @@ impl Gfx {
             glights[i] = l.1;
         }
         let shadows_on = self.shadows && lighting.shadows && sun_visible > 0.0;
+        // 2018 model: sun colour is Lamp0, ColorShift_Bottom the back lamp, everything else comes from the grid
+        let lamp0 = Vec3::splat(0.8 * lighting.brightness) + lighting.shift_top * 0.7;
+        let mut grid_scale = [0.0f32; 4];
+        let mut grid_offset = [0.0f32; 4];
+        if self.lighting18 {
+            let center = lightgrid::center_for(eye, self.grid_state.as_ref().map(|s| s.0.center));
+            let key = lightgrid::key_for(scene, center);
+            if self.grid_state.as_ref().map(|s| &s.0) != Some(&key) {
+                let g = lightgrid::build(scene, lighting, key.clone());
+                let dims = lightgrid::DIMS;
+                self.queue.write_texture(
+                    self.grid_tex.as_image_copy(),
+                    &g.data,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(dims[0] * 4), rows_per_image: Some(dims[2]) },
+                    wgpu::Extent3d { width: dims[0], height: dims[2], depth_or_array_layers: dims[1] },
+                );
+                self.grid_state = Some((key, g.origin));
+            }
+            let origin = self.grid_state.as_ref().map(|s| s.1).unwrap_or(Vec3::ZERO);
+            let extent = Vec3::new(lightgrid::DIMS[0] as f32, lightgrid::DIMS[1] as f32, lightgrid::DIMS[2] as f32) * lightgrid::CELL;
+            let sc = Vec3::ONE / extent;
+            grid_scale = [sc.x, sc.y, sc.z, 0.0];
+            let off = -origin * sc;
+            grid_offset = [off.x, off.y, off.z, 0.0];
+        }
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             shadow_mat: shadow_mat.to_cols_array_2d(),
@@ -1125,6 +1216,13 @@ impl Gfx {
             shift_bottom: lighting.shift_bottom.extend(0.0).into(),
             fog_color: lighting.fog_color.extend(1.0).into(),
             fog: [lighting.fog_start, lighting.fog_end, sun_visible, 1.0 / SHADOW_SIZE as f32],
+            era: [if self.lighting18 { 1.0 } else { 0.0 }, if shadows_on { 1.0 } else { 0.0 }, 0.0, 0.0],
+            lamp0: lamp0.extend(0.0).into(),
+            lamp1: lighting.shift_bottom.extend(0.0).into(),
+            view_dir: [look.x, look.y, look.z, 0.0],
+            grid_scale,
+            grid_offset,
+            grid_border: [lighting.outdoor_ambient.x, lighting.outdoor_ambient.y, lighting.outdoor_ambient.z, 1.0],
             lights: glights,
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -1235,6 +1333,9 @@ impl Gfx {
         emitters.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         for (_, e) in emitters {
             let start = quads.len() as u32;
+            // 1 + LightEmission for the 2018 shader: 1 modulates, 2 adds, between is the premultiplied mix
+            let emission = 1.0 + e.light_emission.clamp(0.0, 1.0);
+            let additive = if self.lighting18 { e.light_emission >= 0.999 } else { e.light_emission > 0.0 };
             let mut ps: Vec<&scene::Particle> = e.particles.iter().collect();
             ps.sort_by(|a, b| (b.pos - eye).length_squared().partial_cmp(&(a.pos - eye).length_squared()).unwrap());
             for p in ps {
@@ -1247,14 +1348,16 @@ impl Gfx {
                 let (s, c) = p.rot.sin_cos();
                 let r = right * c + up * s;
                 let u = up * c - right * s;
+                // Size is the width in studs, which the 2018 era draws as it is; the earlier approximation used half-widths of Size
+                let size = if self.lighting18 { size * 0.5 } else { size };
                 let corners = [center - r * size + u * size, center + r * size + u * size, center + r * size - u * size, center - r * size - u * size];
                 let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
                 for idx in [0usize, 1, 2, 0, 2, 3] {
-                    quads.push(QuadVertex { pos: corners[idx].into(), uv: uvs[idx], color: [col.x, col.y, col.z, alpha], emission: 1.0 });
+                    quads.push(QuadVertex { pos: corners[idx].into(), uv: uvs[idx], color: [col.x, col.y, col.z, alpha], emission });
                 }
             }
             let count = quads.len() as u32 - start;
-            quad_draws.push((e.texture.clone(), start, count, e.light_emission > 0.0));
+            quad_draws.push((e.texture.clone(), start, count, additive));
         }
         let qsize = (quads.len() * std::mem::size_of::<QuadVertex>()) as u64;
         Self::ensure_buffer(&self.device, &mut self.quad_buf, qsize.max(256), wgpu::BufferUsages::VERTEX);
@@ -1360,7 +1463,13 @@ impl Gfx {
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
             for (k, t) in transparent.iter().enumerate() {
-                pass.set_pipeline(if t.4 { &self.scene_transparent_double } else { &self.scene_transparent });
+                let neon = self.lighting18 && t.3.scale_mat[3] as u32 == 288;
+                pass.set_pipeline(match (neon, t.4) {
+                    (true, true) => &self.scene_neon_double,
+                    (true, false) => &self.scene_neon,
+                    (false, true) => &self.scene_transparent_double,
+                    (false, false) => &self.scene_transparent,
+                });
                 if let Some(MeshState::Ready(m)) = self.meshes.get(&t.1) {
                     let bg = t.2.and_then(|x| self.textures.get(x)).and_then(|x| x.as_ref()).unwrap_or(&self.white);
                     pass.set_bind_group(1, bg, &[]);
@@ -1403,6 +1512,14 @@ impl Gfx {
             shift_bottom: [0.0; 4],
             fog_color: [0.0, 0.0, 0.0, 1.0],
             fog: [100000.0, 200000.0, 1.0, 1.0 / SHADOW_SIZE as f32],
+            // the catalog render keeps its own lighting in either era
+            era: [0.0; 4],
+            lamp0: [0.0; 4],
+            lamp1: [0.0; 4],
+            view_dir: [0.0; 4],
+            grid_scale: [0.0; 4],
+            grid_offset: [0.0; 4],
+            grid_border: [0.0, 0.0, 0.0, 1.0],
             lights: [GpuLight::zeroed(); MAX_LIGHTS],
         };
         self.queue.write_buffer(&self.avatar.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -1497,7 +1614,7 @@ impl Gfx {
             dir,
             sigma,
             threshold,
-            _p: [0.0; 2],
+            glow: [0.0; 2],
         };
         // BlurEffect: Size is roughly a pixel radius at 1080p
         let sigma_full = fx.blur * 0.55 * (h / 1080.0);
@@ -1507,10 +1624,19 @@ impl Gfx {
             self.post_pass(enc, &self.blur_pipe, &self.half_a, &self.half_b, 1, p(&self.half_a, [1.0, 0.0], sigma_half, 0.0));
             self.post_pass(enc, &self.blur_pipe, &self.half_b, &self.half_a, 2, p(&self.half_b, [0.0, 1.0], sigma_half, 0.0));
         }
-        // bloom from bright (neon / lights)
-        self.post_pass(enc, &self.down_pipe, &self.half_a, &self.quarter_a, 3, p(&self.half_a, [0.0, 0.0], 0.0, 1.05));
-        self.post_pass(enc, &self.blur_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], 4.0, 0.0));
-        self.post_pass(enc, &self.blur_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], 4.0, 0.0));
+        if self.lighting18 {
+            // glow straight from the scene (alpha holds the Neon mask), blurred in all four channels
+            let mut gp = p(&self.hdr, [0.0, 0.0], 0.0, 0.0);
+            gp.glow = [GLOW_K0, GLOW_K1];
+            self.post_pass(enc, &self.glow_down_pipe, &self.hdr, &self.quarter_a, 3, gp);
+            self.post_pass(enc, &self.blur4_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], 4.0, 0.0));
+            self.post_pass(enc, &self.blur4_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], 4.0, 0.0));
+        } else {
+            // bloom from bright (neon / lights)
+            self.post_pass(enc, &self.down_pipe, &self.half_a, &self.quarter_a, 3, p(&self.half_a, [0.0, 0.0], 0.0, 1.05));
+            self.post_pass(enc, &self.blur_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], 4.0, 0.0));
+            self.post_pass(enc, &self.blur_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], 4.0, 0.0));
+        }
 
         let cc = CcParams {
             brightness: fx.brightness,
@@ -1518,7 +1644,7 @@ impl Gfx {
             saturation: fx.saturation,
             blur_mix: if sigma_half > 0.3 { (sigma_half / 1.5).min(1.0) } else { 0.0 },
             tint: fx.tint.extend(1.0).into(),
-            bloom: [fx.bloom, fx.clear, 0.0, 0.0],
+            bloom: [fx.bloom, fx.clear, if self.lighting18 { 1.0 } else { 0.0 }, if fx.bloom > 0.0 { GLOW_STRENGTH } else { 0.0 }],
         };
         self.queue.write_buffer(&self.cc_buf, 0, bytemuck::bytes_of(&cc));
         self.queue.write_buffer(&self.post_bufs[6], 0, bytemuck::bytes_of(&p(&self.hdr, [0.0, 0.0], 0.0, 0.0)));

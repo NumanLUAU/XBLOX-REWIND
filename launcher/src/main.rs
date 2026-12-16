@@ -13,6 +13,7 @@ mod config;
 mod gfx;
 mod hub;
 mod input;
+mod lightgrid;
 mod launch;
 mod mesh;
 mod party;
@@ -570,6 +571,7 @@ impl App {
         if let Some(g) = self.gfx.as_mut() {
             // Configure > Lighting: Voxel (after 2020) always casts shadows
             g.shadows = cfg.shadows || cfg.ui("Lighting") != "Before 2020";
+            g.lighting18 = cfg.ui("Lighting") == "Before 2020";
         }
         cfg.save();
     }
@@ -938,6 +940,7 @@ impl ApplicationHandler for App {
         }
         let mut gfx = gfx::Gfx::new(window.clone()).expect("graphics init failed");
         gfx.shadows = self.shell.cfg.shadows;
+        gfx.lighting18 = self.shell.cfg.ui("Lighting") == "Before 2020";
         let mut fonts = ui::Fonts::new(&self.content);
         fonts.texture = gfx.add_ui_texture(fonts.size, fonts.size, &fonts.atlas);
         let mut ui = ui::Ui::new(fonts);

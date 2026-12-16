@@ -2,10 +2,12 @@
     written by: @corescripts
 */
 
-// Roblox-style (2016 "compatibility") lighting:
-//   ambient + outdoor ambient, sun diffuse tinted by ColorShift_Top/Bottom,
-//   sun shadow map, point/surface/spot lights, specular per material, reflectance,
-//   linear fog, procedural studs/inlets and material patterns.
+// Roblox-style lighting, two models picked by Configure > Lighting (g.era.x):
+//   2018 ("Before 2020"): the engine's own formula. Ambient + sun * visibility + baked light grid
+//   (point/surface/spot lights and sky light live in a 3D texture, no N.L), all in gamma space,
+//   view-depth fog, Neon unlit with its glow mask in alpha.
+//   after 2020: ambient + outdoor ambient, per-pixel lights, radial fog (the earlier approximation).
+// Procedural studs/inlets and material patterns are shared.
 
 struct Light {
     pos_range: vec4<f32>,
@@ -24,12 +26,21 @@ struct Globals {
     shift_bottom: vec4<f32>,
     fog_color: vec4<f32>,
     fog: vec4<f32>,            // start, end, sun visible, shadow texel
+    era: vec4<f32>,            // x: 2018 model, y: shadow strength
+    lamp0: vec4<f32>,          // sun colour (diffuse and specular)
+    lamp1: vec4<f32>,          // back light where N.L < 0
+    view_dir: vec4<f32>,
+    grid_scale: vec4<f32>,     // light grid: world * scale + offset = 0..1 inside
+    grid_offset: vec4<f32>,
+    grid_border: vec4<f32>,    // rgb light, a sun visibility outside the grid
     lights: array<Light, 48>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_tex: texture_depth_2d;
 @group(0) @binding(2) var shadow_smp: sampler_comparison;
+@group(0) @binding(3) var grid_tex: texture_3d<f32>;
+@group(0) @binding(4) var grid_smp: sampler;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var smp: sampler;
 
@@ -120,8 +131,10 @@ fn fbm(p: vec3<f32>) -> f32 {
 
 // Returns (albedo multiplier, specular strength, specular power)
 fn material(mat: u32, p: vec3<f32>) -> vec3<f32> {
+    // the 2018 high quality plastic shaders use fixed specular 0.4 and power 9 for both plastics
+    let e18 = g.era.x > 0.5;
     switch mat {
-        case 272u: { return vec3<f32>(1.0, 0.35, 40.0); }                              // SmoothPlastic
+        case 272u: { return select(vec3<f32>(1.0, 0.35, 40.0), vec3<f32>(1.0, 0.4, 9.0), e18); }  // SmoothPlastic
         case 288u: { return vec3<f32>(1.0, 0.0, 1.0); }                                // Neon
         case 512u: {                                                                     // Wood
             let r = sin((p.x * 0.4 + fbm(p * vec3<f32>(0.3, 3.0, 0.3)) * 3.0) * 6.0);
@@ -154,7 +167,7 @@ fn material(mat: u32, p: vec3<f32>) -> vec3<f32> {
         case 804u: { return vec3<f32>(0.85 + 0.2 * fbm(p * 0.6), 0.1, 8.0); }            // CrackedLava
         case 1536u: { return vec3<f32>(1.0, 0.9, 80.0); }                                // Ice
         case 1568u: { return vec3<f32>(1.0, 1.0, 120.0); }                               // Glass
-        default: { return vec3<f32>(1.0, 0.18, 20.0); }                                  // Plastic
+        default: { return select(vec3<f32>(1.0, 0.18, 20.0), vec3<f32>(1.0, 0.4, 9.0), e18); }  // Plastic
     }
 }
 
@@ -171,6 +184,15 @@ fn shadow_factor(world: vec3<f32>, n: vec3<f32>) -> f32 {
         }
     }
     return s / 9.0;
+}
+
+// The voxel light grid, looked up 6 studs out along the geometric normal like the engine does.
+// rgb: light added to everything (no N.L), a: how much sun reaches the cell.
+fn grid_cell(world: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+    let gp = (world + n * 6.0) * g.grid_scale.xyz + g.grid_offset.xyz;
+    let outside = any(gp < vec3<f32>(0.0)) || any(gp > vec3<f32>(1.0));
+    let cell = textureSampleLevel(grid_tex, grid_smp, vec3<f32>(gp.x, gp.z, gp.y), 0.0);
+    return select(cell, g.grid_border, outside);
 }
 
 fn face_of(n: vec3<f32>) -> u32 {
@@ -363,7 +385,18 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
     let L = g.sun_dir.xyz;
     let ndl = dot(n, L);
 
+    let era = g.era.x > 0.5;
+    // 2018 fog runs on view depth (clip w), not on distance, and Neon takes the full factor
+    let depth = dot(v.world - g.cam_pos.xyz, g.view_dir.xyz);
+    let fog18 = clamp((g.fog.y - depth) / max(g.fog.y - g.fog.x, 1.0), 0.0, 1.0);
+
     if (mat == 288u) {
+        if (era) {
+            // DefaultNeonFS: plain part colour. Alpha is the glow mask: opaque neon writes 1 - coverage,
+            // translucent neon returns coverage and the neon blend state turns it into 1 - coverage
+            let cov = fog18 * alpha;
+            return vec4<f32>(mix(g.fog_color.rgb, base, fog18), select(cov, 1.0 - cov, v.color.a > 0.998));
+        }
         // Neon: self-lit and blooms
         let c = base * 1.9 + vec3<f32>(0.15);
         let dist = length(g.cam_pos.xyz - v.world);
@@ -371,49 +404,69 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
         return vec4<f32>(mix(c, g.fog_color.rgb, fogf * 0.7), alpha);
     }
 
-    let sh = select(1.0, shadow_factor(v.world, n), ndl > 0.0) * g.fog.z;
-    let sky_vis = 0.35 + 0.3 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    var light = g.ambient.rgb + g.outdoor.rgb * sky_vis;
-    let sun_col = vec3<f32>(0.8) * g.sun_dir.w + g.shift_top.rgb * 0.7;
-    light = light + sun_col * max(ndl, 0.0) * sh;
-    light = light + g.shift_bottom.rgb * max(-ndl, 0.0);
-
-    var spec = vec3<f32>(0.0);
-    let h = normalize(L + view);
-    spec = spec + sun_col * pow(max(dot(n, h), 0.0), m.z) * m.y * sh * step(0.0, ndl);
-
-    let nl = u32(g.outdoor.w);
-    for (var i = 0u; i < nl; i = i + 1u) {
-        let li = g.lights[i];
-        let d = li.pos_range.xyz - v.world;
-        let dist = length(d);
-        let rng = li.pos_range.w;
-        if (dist > rng) { continue; }
-        let ld = d / max(dist, 1e-4);
-        var att = clamp(1.0 - dist / rng, 0.0, 1.0);
-        att = att * att;
-        let kind = li.color_kind.w;
-        if (kind > 0.5) {
-            // surface / spot: cone around the emitting direction
-            let cone = dot(-ld, li.dir_angle.xyz);
-            let cosA = cos(radians(li.dir_angle.w) * 0.5);
-            if (cone < cosA) { continue; }
-            att = att * smoothstep(cosA, min(cosA + 0.15, 1.0), cone);
+    var c: vec3<f32>;
+    var sh = 1.0;
+    if (era) {
+        let ng = select(-normalize(v.normal), normalize(v.normal), front);
+        let cell = grid_cell(v.world, ng);
+        var shadow = 0.0;
+        if (ndl > 0.0) {
+            shadow = (1.0 - shadow_factor(v.world, n)) * g.era.y;
         }
-        let diff = max(dot(n, ld), 0.0);
-        light = light + li.color_kind.rgb * diff * att;
-        let hh = normalize(ld + view);
-        spec = spec + li.color_kind.rgb * pow(max(dot(n, hh), 0.0), m.z) * m.y * att;
-    }
+        // sun visibility scales the sun diffuse, the back lamp and the sun specular together
+        sh = (1.0 - shadow) * cell.a * g.fog.z;
+        let diffuse = max(ndl, 0.0) * g.lamp0.rgb + max(-ndl, 0.0) * g.lamp1.rgb;
+        var albedo = base * occl;
+        if (reflectance > 0.0) {
+            // the environment replaces the paint before lighting, so reflections are lit like paint
+            albedo = mix(albedo, sky_color(reflect(-view, n)), clamp(reflectance, 0.0, 1.0));
+        }
+        let spec = step(0.0, ndl) * m.y * pow(clamp(dot(n, normalize(L + view)), 0.0, 1.0), m.z);
+        c = (g.ambient.rgb + diffuse * sh + cell.rgb) * albedo + g.lamp0.rgb * (spec * sh);
+    } else {
+        sh = select(1.0, shadow_factor(v.world, n), ndl > 0.0) * g.fog.z;
+        let sky_vis = 0.35 + 0.3 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+        var light = g.ambient.rgb + g.outdoor.rgb * sky_vis;
+        let sun_col = vec3<f32>(0.8) * g.sun_dir.w + g.shift_top.rgb * 0.7;
+        light = light + sun_col * max(ndl, 0.0) * sh;
+        light = light + g.shift_bottom.rgb * max(-ndl, 0.0);
 
-    var c = base * light * occl + spec;
+        var spec = vec3<f32>(0.0);
+        let h = normalize(L + view);
+        spec = spec + sun_col * pow(max(dot(n, h), 0.0), m.z) * m.y * sh * step(0.0, ndl);
+
+        let nl = u32(g.outdoor.w);
+        for (var i = 0u; i < nl; i = i + 1u) {
+            let li = g.lights[i];
+            let d = li.pos_range.xyz - v.world;
+            let dist = length(d);
+            let rng = li.pos_range.w;
+            if (dist > rng) { continue; }
+            let ld = d / max(dist, 1e-4);
+            var att = clamp(1.0 - dist / rng, 0.0, 1.0);
+            att = att * att;
+            let kind = li.color_kind.w;
+            if (kind > 0.5) {
+                // surface / spot: cone around the emitting direction
+                let cone = dot(-ld, li.dir_angle.xyz);
+                let cosA = cos(radians(li.dir_angle.w) * 0.5);
+                if (cone < cosA) { continue; }
+                att = att * smoothstep(cosA, min(cosA + 0.15, 1.0), cone);
+            }
+            let diff = max(dot(n, ld), 0.0);
+            light = light + li.color_kind.rgb * diff * att;
+            let hh = normalize(ld + view);
+            spec = spec + li.color_kind.rgb * pow(max(dot(n, hh), 0.0), m.z) * m.y * att;
+        }
+        c = base * light * occl + spec;
+    }
     if ((flags & 16u) != 0u) {
         let fres = 0.05 + 0.95 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 5.0);
         let rc = sky_color(reflect(-view, n)) * (0.75 + 0.25 * sh);
         c = mix(c, rc, clamp(fres * 1.1 + 0.1, 0.0, 1.0));
         alpha = mix(alpha, 1.0, fres * 0.7);
     }
-    if (reflectance > 0.0) {
+    if (reflectance > 0.0 && !era) {
         let r = reflect(-view, n);
         c = mix(c, sky_color(r) * (0.6 + 0.4 * sh), clamp(reflectance, 0.0, 1.0));
     }
@@ -425,6 +478,12 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
         c = mix(c, vec3<f32>(1.7, 0.55, 0.12), crack);
     }
 
+    if (era) {
+        c = mix(g.fog_color.rgb, c, fog18);
+        // 8-bit framebuffer: nothing exceeds 1, which is also what keeps white walls from glowing
+        // opaque surfaces write alpha 1 (no glow mask) whatever their texture alpha was
+        return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), select(alpha, 1.0, v.color.a > 0.998));
+    }
     let dist = length(g.cam_pos.xyz - v.world);
     let fogf = clamp((dist - g.fog.x) / max(g.fog.y - g.fog.x, 1.0), 0.0, 1.0);
     c = mix(c, g.fog_color.rgb, fogf);
@@ -465,8 +524,29 @@ fn fs_quad(v: POut) -> @location(0) vec4<f32> {
     var c = t.rgb * v.color.rgb;
     let a = t.a * v.color.a;
     if (a < 0.003) { discard; }
+    if (g.era.x > 0.5) {
+        let depth = dot(v.world - g.cam_pos.xyz, g.view_dir.xyz);
+        let f = clamp((g.fog.y - depth) / max(g.fog.y - g.fog.x, 1.0), 0.0, 1.0);
+        if (v.emission > 1.99) {
+            // additive sprites (LightEmission 1): the colour is added to the texture, then weighted by alpha
+            return vec4<f32>((t.rgb + v.color.rgb) * f, a);
+        }
+        if (v.emission > 1.001) {
+            // LightEmission between 0 and 1 (ParticleCurveCrazyFS): premultiplied colour from the texture
+            // alone with alpha scaled by (1 - emission); un-premultiplied here for the straight alpha blend
+            let k = max(2.0 - v.emission, 0.02);
+            return vec4<f32>(mix(g.fog_color.rgb, t.rgb / k, f), a * k);
+        }
+        if (v.emission < 0.5) {
+            // decals are lit like the surface under them: no normal here, so a flat share of the sun
+            let cell = grid_cell(v.world, normalize(g.cam_pos.xyz - v.world));
+            c = c * (g.ambient.rgb + g.lamp0.rgb * (0.6 * cell.a * g.fog.z) + cell.rgb);
+        }
+        // modulate particles have LightInfluence 0 by default: unlit
+        return vec4<f32>(mix(g.fog_color.rgb, c, f), a);
+    }
     // particles are mostly unlit in this era; decals get the scene ambient
-    let lit = mix(g.ambient.rgb + g.outdoor.rgb + vec3<f32>(0.6) * g.sun_dir.w, vec3<f32>(1.0), v.emission);
+    let lit = mix(g.ambient.rgb + g.outdoor.rgb + vec3<f32>(0.6) * g.sun_dir.w, vec3<f32>(1.0), min(v.emission, 1.0));
     c = c * lit;
     let dist = length(g.cam_pos.xyz - v.world);
     let fogf = clamp((dist - g.fog.x) / max(g.fog.y - g.fog.x, 1.0), 0.0, 1.0);
