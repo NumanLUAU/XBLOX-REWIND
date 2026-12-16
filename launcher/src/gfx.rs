@@ -240,6 +240,8 @@ pub struct Gfx {
     pub lighting18: bool,
     grid_tex: wgpu::Texture,
     grid_state: Option<(lightgrid::GridKey, Vec3)>,
+    mesh_bounds: lightgrid::MeshBounds,
+    grid_built: std::time::Instant,
     pub capture: Option<std::path::PathBuf>,
     avatar: AvatarPass,
     /// ui_textures index of the avatar render
@@ -809,6 +811,8 @@ impl Gfx {
             lighting18: true,
             grid_tex,
             grid_state: None,
+            mesh_bounds: HashMap::new(),
+            grid_built: std::time::Instant::now(),
             capture: None,
             avatar,
             avatar_ui: 0,
@@ -873,6 +877,12 @@ impl Gfx {
             contents: bytemuck::cast_slice(&m.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for v in &m.vertices {
+            lo = lo.min(Vec3::from(v.pos));
+            hi = hi.max(Vec3::from(v.pos));
+        }
+        self.mesh_bounds.insert(key, (lo, hi));
         self.meshes.insert(key, MeshState::Ready(GpuMesh { vb, ib, count: m.indices.len() as u32 }));
     }
 
@@ -1186,9 +1196,14 @@ impl Gfx {
         let mut grid_offset = [0.0f32; 4];
         if self.lighting18 {
             let center = lightgrid::center_for(eye, self.grid_state.as_ref().map(|s| s.0.center));
-            let key = lightgrid::key_for(scene, center);
+            // meshes stream in while a room loads: fold them into the grid at most once a second
+            let meshes = match &self.grid_state {
+                Some(s) if self.grid_built.elapsed().as_secs_f32() < 1.0 => s.0.meshes,
+                _ => self.mesh_bounds.len(),
+            };
+            let key = lightgrid::key_for(scene, center, meshes);
             if self.grid_state.as_ref().map(|s| &s.0) != Some(&key) {
-                let g = lightgrid::build(scene, lighting, key.clone());
+                let g = lightgrid::build(scene, &self.mesh_bounds, lighting, key.clone());
                 let dims = lightgrid::DIMS;
                 self.queue.write_texture(
                     self.grid_tex.as_image_copy(),
@@ -1197,6 +1212,7 @@ impl Gfx {
                     wgpu::Extent3d { width: dims[0], height: dims[2], depth_or_array_layers: dims[1] },
                 );
                 self.grid_state = Some((key, g.origin));
+                self.grid_built = std::time::Instant::now();
             }
             let origin = self.grid_state.as_ref().map(|s| s.1).unwrap_or(Vec3::ZERO);
             let extent = Vec3::new(lightgrid::DIMS[0] as f32, lightgrid::DIMS[1] as f32, lightgrid::DIMS[2] as f32) * lightgrid::CELL;

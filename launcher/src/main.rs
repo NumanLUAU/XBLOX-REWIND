@@ -810,11 +810,14 @@ impl App {
             scene.update(now, dt);
             fx = Some(if self.shell.cfg.background_filter { gfx::PostFx { clear: 0.62, bloom: 0.2, ..gfx::PostFx::menu() } } else { gfx::PostFx { bloom: 0.2, ..Default::default() } });
             cam = Some(if era18 {
-                // cameraCFrames.default from the 2018 AvatarStarterScriptV2
-                rbxl::CFrame {
-                    pos: glam::Vec3::new(10.2426682, 5.1197648, -30.9536419),
-                    rot: glam::Mat3::from_cols(glam::Vec3::new(-0.946675897, 0.0, 0.322187454), glam::Vec3::new(0.123298854, 0.92387563, 0.36228618), glam::Vec3::new(-0.297661126, 0.382692933, -0.874610782)),
-                }
+                // CharacterManager.handleCameraChange: LayoutInfo.CameraDefaultPosition looking at the torso;
+                // the console's CameraCenterScreenPosition is (0,0), so there is no extra yaw or pitch.
+                let pos = glam::Vec3::new(11.4540, 4.4313, -24.0810);
+                let focus = self.editor_stage.map(|s| s.pos).unwrap_or(glam::Vec3::new(15.276206, 3.71000099, -16.8211784));
+                let look = (focus - pos).normalize();
+                let right = look.cross(glam::Vec3::Y).normalize();
+                let up = right.cross(look);
+                rbxl::CFrame { pos, rot: glam::Mat3::from_cols(right, up, -look) }
             } else {
                 avatar::editor_camera(self.editor_stage)
             });

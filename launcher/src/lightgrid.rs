@@ -10,6 +10,10 @@
 // >> imports
 use crate::scene::{self, LightKind, Lighting, MeshKey, Scene};
 use glam::Vec3;
+use std::collections::HashMap;
+
+/// vertex bounds (min, max) of every uploaded mesh, in mesh space
+pub type MeshBounds = HashMap<MeshKey, (Vec3, Vec3)>;
 
 /// cells per axis; the texture is (x, z, y) like the shader's yzx swizzle
 pub const DIMS: [u32; 3] = [64, 32, 64];
@@ -31,6 +35,8 @@ pub struct GridKey {
     pub zone: String,
     pub parts: usize,
     pub lights: usize,
+    /// meshes with known bounds: the grid is redone as the room's meshes stream in
+    pub meshes: usize,
     pub sun: [i32; 3],
     pub outdoor: [u32; 3],
     pub active: u64,
@@ -54,7 +60,7 @@ pub fn center_for(eye: Vec3, previous: Option<[i32; 3]>) -> [i32; 3] {
     [s.x as i32, s.y as i32, s.z as i32]
 }
 
-pub fn key_for(scene: &Scene, center: [i32; 3]) -> GridKey {
+pub fn key_for(scene: &Scene, center: [i32; 3], meshes: usize) -> GridKey {
     let sun = scene.sun_direction();
     let mut active = 0u64;
     for li in 0..scene.lights.len() {
@@ -67,6 +73,7 @@ pub fn key_for(scene: &Scene, center: [i32; 3]) -> GridKey {
         zone: scene.zone.clone(),
         parts: scene.parts.len(),
         lights: scene.lights.len(),
+        meshes,
         sun: [(sun.x * 200.0) as i32, (sun.y * 200.0) as i32, (sun.z * 200.0) as i32],
         outdoor: [scene.lighting.outdoor_ambient.x.to_bits(), scene.lighting.outdoor_ambient.y.to_bits(), scene.lighting.outdoor_ambient.z.to_bits()],
         active,
@@ -102,7 +109,7 @@ fn cell_center(origin: Vec3, x: i32, y: i32, z: i32) -> Vec3 {
     origin + (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * CELL
 }
 
-fn voxelize(scene: &Scene, origin: Vec3) -> Vec<bool> {
+fn voxelize(scene: &Scene, bounds: &MeshBounds, origin: Vec3) -> Vec<bool> {
     let n = (DIMS[0] * DIMS[1] * DIMS[2]) as usize;
     let mut solid = vec![false; n];
     let extent = Vec3::new(DIMS[0] as f32, DIMS[1] as f32, DIMS[2] as f32) * CELL;
@@ -111,10 +118,10 @@ fn voxelize(scene: &Scene, origin: Vec3) -> Vec<bool> {
         if !p.visible || p.alpha < 0.5 || p.flags & (scene::FLAG_TERRAIN | scene::FLAG_WATER) != 0 {
             continue;
         }
-        // primitives are drawn at mesh_scale (Block/SpecialMesh resize the part), imported meshes keep the part box
-        let (center, half) = match p.mesh {
-            MeshKey::Box | MeshKey::Wedge | MeshKey::CornerWedge | MeshKey::CylX | MeshKey::CylY | MeshKey::Sphere | MeshKey::Head => (p.cf.point(p.mesh_offset), p.mesh_scale * 0.5),
-            _ => (p.cf.pos, p.size * 0.5),
+        // the box the mesh really covers: its vertex bounds scaled like the draw does (a missing mesh draws as a box)
+        let (center, half) = match bounds.get(&p.mesh) {
+            Some((lo, hi)) => (p.cf.point(p.mesh_offset + (*lo + *hi) * 0.5 * p.mesh_scale), (*hi - *lo) * 0.5 * p.mesh_scale.abs()),
+            None => (p.cf.point(p.mesh_offset), p.fallback_scale * 0.5),
         };
         // small props do not block light at this resolution
         if half.max_element() * 2.0 < CELL {
@@ -167,11 +174,11 @@ fn blocked(occ: &Occupancy, from: Vec3, to: Vec3, skip: f32) -> bool {
     false
 }
 
-pub fn build(scene: &Scene, lighting: &Lighting, key: GridKey) -> LightGrid {
+pub fn build(scene: &Scene, bounds: &MeshBounds, lighting: &Lighting, key: GridKey) -> LightGrid {
     let extent = Vec3::new(DIMS[0] as f32, DIMS[1] as f32, DIMS[2] as f32) * CELL;
     let c = Vec3::new(key.center[0] as f32, key.center[1] as f32, key.center[2] as f32);
     let origin = c - extent * 0.5;
-    let occ = Occupancy { origin, solid: voxelize(scene, origin) };
+    let occ = Occupancy { origin, solid: voxelize(scene, bounds, origin) };
     let n = (DIMS[0] * DIMS[1] * DIMS[2]) as usize;
     let sun = scene.sun_direction();
 
@@ -329,13 +336,6 @@ pub fn build(scene: &Scene, lighting: &Lighting, key: GridKey) -> LightGrid {
         data[i * 4 + 1] = (c.y * 255.0 + 0.5) as u8;
         data[i * 4 + 2] = (c.z * 255.0 + 0.5) as u8;
         data[i * 4 + 3] = (out_sun[i] * 255.0 + 0.5) as u8;
-    }
-    if std::env::var("XBOX_GRID_DEBUG").is_ok() {
-        let solid = occ.solid.iter().filter(|s| **s).count();
-        let sky_avg = sky.iter().sum::<f32>() / n as f32;
-        let sun_avg = out_sun.iter().sum::<f32>() / n as f32;
-        let rgb_max = out_rgb.iter().fold(Vec3::ZERO, |a, b| a.max(*b));
-        eprintln!("light grid origin {origin:?} solid {solid}/{n} sky {sky_avg:.3} sun {sun_avg:.3} rgb max {rgb_max:?} lights {} sun dir {sun:?}", scene.lights.len());
     }
     LightGrid { key, origin, data }
 }
