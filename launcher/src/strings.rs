@@ -85,6 +85,7 @@ pub const ROBUX_STORE_DESCRIPTION: &str = "Buy ROBUX to purchase upgrades for yo
 pub const ROBUX_BALANCE_OVERLAY_TITLE: &str = "ROBUX Balance";
 pub const ROBUX_BALANCE_OVERLAY_PHRASE: &str =
     "Your ROBUX balance is shared across every platform you play ROBLOX on. Purchases made in this launcher are simulated and only last until you close it.";
+pub const MORE_GAMES: &str = "More Games";
 pub const NO_FRIENDS_ONLINE: &str = "None of your friends are online.";
 pub const NO_FRIENDS: &str = "None of your friends are online right now.";
 pub const ENGAGEMENT_HINT: &str = "Press any button to start";

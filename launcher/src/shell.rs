@@ -2346,6 +2346,9 @@ impl Shell {
             None => {
                 ui.rect(r, GREY_BUTTON, 1.0);
                 ui.image("rbxasset://textures/ui/Shell/Icons/GamePlusIcon.png", Rect::new(r.x + r.w * 0.5 - 51.0, r.y + r.h * 0.5 - 51.0, 102.0, 102.0), WHITE, 1.0);
+                if popup {
+                    popup_text(ui, sel, r, s::MORE_GAMES);
+                }
             }
         }
         if focused && frame {
@@ -2424,8 +2427,9 @@ impl Shell {
         }
         }
 
-        // Sorts: FAVORITES, RECENTLY PLAYED and FEATURED side by side, each one 378 tile over two
-        // 186s with a "..." button underneath that opens it as a carousel. Nothing scrolls.
+        // Sorts (GameSort): FAVORITES and RECENTLY PLAYED only get a column when they hold more than two
+        // games, each one 378 tile over two 184s with a "..." button underneath that opens it as a
+        // carousel. FEATURED takes the rest of the 1234 px container as a plain grid. Nothing scrolls.
         if self.sorts.is_none() {
             self.loading(ui, Vec2::new(p.x + 1100.0, p.y + 300.0));
             return;
@@ -2433,29 +2437,62 @@ impl Shell {
         let favs = self.favorites.clone().unwrap_or_default();
         let featured: Vec<GameInfo> = self.sorts.as_ref().and_then(|v| v.first()).map(|s| s.games.clone()).unwrap_or_default();
         let recent = self.recent.clone().unwrap_or_default();
-        let ty = p.y + 37.0;
+        let ty = p.y + 36.0;
         let col_w = 378.0;
-        let step = ((p.w - 486.0 - col_w) / 2.0).max(col_w + 20.0);
+        let x0 = p.x + p.w - 1234.0;
         let mut open = None;
         let mut more = None;
         let third = if crate::pcgames::only() { "ALL GAMES" } else { "FEATURED" };
-        for (gi, (title, games)) in [("FAVORITES", &favs), ("RECENTLY PLAYED", &recent), (third, &featured)].into_iter().enumerate() {
-            let x0 = p.x + 486.0 + gi as f32 * step;
-            ui.label(title, Font::Regular, SUBHEADER, Rect::new(x0, p.y, col_w, 38.0), Align::Start, Align::Start, WHITE, 1.0);
-            let rects = [Rect::new(x0, ty, col_w, col_w), Rect::new(x0, ty + col_w + 7.0, 186.0, 186.0), Rect::new(x0 + col_w - 186.0, ty + col_w + 7.0, 186.0, 186.0)];
+        let names = ["Favorites", "Recently Played", if crate::pcgames::only() { "All Games" } else { "Featured" }];
+        // sort index for each column, in display order
+        let mut main: Vec<usize> = [(0, favs.len()), (1, recent.len())].into_iter().filter(|(_, n)| *n > 2).map(|(i, _)| i).collect();
+        let gap = if main.len() == 2 { 50.0 } else { 28.0 };
+        // with both of them present, Featured is the third 378 column
+        if main.len() == 2 {
+            main.push(2);
+        }
+        for (col, &gi) in main.iter().enumerate() {
+            let games = [&favs, &recent, &featured][gi];
+            let x = x0 + col as f32 * (col_w + gap);
+            ui.label(["FAVORITES", "RECENTLY PLAYED", third][gi], Font::Regular, SUBHEADER, Rect::new(x, p.y, col_w, 38.0), Align::Start, Align::Start, WHITE, 1.0);
+            let rects = [Rect::new(x, ty, col_w, col_w), Rect::new(x, ty + col_w + 10.0, 184.0, 184.0), Rect::new(x + 194.0, ty + col_w + 10.0, 184.0, 184.0)];
             for (k, r) in rects.iter().enumerate() {
                 let sel = id("homegrid", (gi * 100 + k) as u64);
                 if self.game_tile(ui, sel, *r, games.get(k)) && !games.is_empty() {
-                    let name = ["Favorites", "Recently Played", if crate::pcgames::only() { "All Games" } else { "Featured" }][gi];
-                    self.v3_see_all = Some((name.to_string(), games.clone(), "HOME"));
+                    self.v3_see_all = Some((names[gi].to_string(), games.clone(), "HOME"));
                 }
                 if !blocked && ui.pressed(sel) {
                     open = games.get(k).map(|g| (g.universe_id, g.place_id));
                 }
             }
-            let r = Rect::new(x0 + col_w - 108.0, ty + col_w + 7.0 + 186.0 + 12.0, 108.0, 50.0);
+            let r = Rect::new(x + col_w - 108.0, ty + col_w + 10.0 + 184.0 + 12.0, 108.0, 50.0);
             if more_button(ui, id("homemore", gi as u64), r) && !blocked {
                 more = Some(gi);
+            }
+        }
+        // Featured: grid beside one main column (3 x 2 of 276), or alone (4 x 2 of 300)
+        let (gx, gw, tile, space, cols) = match main.len() {
+            0 => (x0, 1236.0, 300.0, Vec2::new(12.0, 12.0), 4),
+            1 => (x0 + col_w + gap - 2.0, 858.0, 276.0, Vec2::new(15.0, 20.0), 3),
+            _ => (0.0, 0.0, 0.0, Vec2::new(0.0, 0.0), 0),
+        };
+        if cols > 0 {
+            ui.label(third, Font::Regular, SUBHEADER, Rect::new(gx, p.y, gw, 38.0), Align::Start, Align::Start, WHITE, 1.0);
+            for k in 0..cols * 2 {
+                let (c, rw) = ((k % cols) as f32, (k / cols) as f32);
+                let r = Rect::new(gx + c * (tile + space.x), ty + rw * (tile + space.y), tile, tile);
+                let sel = id("homegrid", (200 + k) as u64);
+                if self.game_tile(ui, sel, r, featured.get(k)) && !featured.is_empty() {
+                    self.v3_see_all = Some((names[2].to_string(), featured.clone(), "HOME"));
+                }
+                if !blocked && ui.pressed(sel) {
+                    open = featured.get(k).map(|g| (g.universe_id, g.place_id));
+                }
+            }
+            let gh = 2.0 * tile + space.y;
+            let r = Rect::new(gx + gw - 108.0, ty + gh + 12.0, 108.0, 50.0);
+            if more_button(ui, id("homemore", 2), r) && !blocked {
+                more = Some(2);
             }
         }
         if let Some((u, pl)) = open {
