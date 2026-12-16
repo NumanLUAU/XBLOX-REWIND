@@ -326,7 +326,7 @@ enum Screen {
     /// the v3.0 Robux packages, opened from the corner icon
     Robux { t0: f32 },
     Account { t0: f32 },
-    Overscan { edges: Vec2, shown: Vec2, last: f32 },
+    Overscan { edges: Vec2, shown: Vec2, last: f32, accel: f32 },
     Achievements { t0: f32 },
     /// party: members, settings, leave (or host / join when not in one)
     Party { t0: f32 },
@@ -758,7 +758,7 @@ impl Shell {
             "loading" => self.stack.push(Screen::Loading { name: "Natural Disaster Survival".into(), creator: "Stickmasterluke".into(), thumb: Some("rbxasset://textures/ui/Shell/Images/Robux/Robux02.png".into()), icon: Some("rbxasset://textures/ui/Shell/Images/Robux/RobuxSquare01.png".into()), t0: -10.0, launched: true, error: None, pids: vec![], window: None, presses: vec![], stop: Arc::new(AtomicBool::new(false)) }),
             "waiting" => self.stack.push(Screen::Loading { name: "Natural Disaster Survival".into(), creator: "Stickmasterluke".into(), thumb: None, icon: None, t0: -10.0, launched: true, error: None, pids: vec![], window: Some(-10.0), presses: vec![], stop: Arc::new(AtomicBool::new(false)) }),
             "account" => self.stack.push(Screen::Account { t0: -10.0 }),
-            "overscan" => self.stack.push(Screen::Overscan { edges: Vec2::splat(0.9), shown: Vec2::splat(0.9), last: -1.0 }),
+            "overscan" => self.stack.push(Screen::Overscan { edges: Vec2::splat(0.9), shown: Vec2::splat(0.9), last: -1.0, accel: 1.0 }),
             "social" => self.stack.push(Screen::Social { t0: -10.0, scroll: 0.0 }),
             "signin" => self.stack = vec![Screen::SignIn { cookie: String::new(), busy: false }],
             "quicklogin" => self.stack = vec![Screen::QuickLogin { t0: -10.0 }],
@@ -1738,6 +1738,7 @@ impl Shell {
         // ConfirmPrompt is opened with hideCurrent, so the screen under it is not drawn
         let hide_current = matches!(self.overlay, Some(Overlay::Confirm { .. }));
         V3_ON.store(self.cfg.ui("Version") >= "v3.0", std::sync::atomic::Ordering::Relaxed);
+        audio.v3 = V3_ON.load(std::sync::atomic::Ordering::Relaxed);
         // v3.0 back labels name the tab you came from
         V3_BACK.with(|b| *b.borrow_mut() = s::word(TABS[self.tab.min(TABS.len() - 1)]).to_uppercase());
         match self.stack.last() {
@@ -1815,7 +1816,11 @@ impl Shell {
         }
         if ui.moved && had_focus != ui.focus {
             let on_keyboard = self.overlay.is_none() && matches!(self.stack.last(), Some(Screen::Search { .. }));
-            audio.play(if on_keyboard { "KeyboardMove" } else { "MoveSelection" }, 1.0);
+            // the primary nav bar items have no MoveSelection sound in 1.616
+            let in_nav = audio.v3 && ui.focus.is_some_and(|f| (0..TABS.len() as u64).any(|i| f == id("tab", i)) || (0..3).any(|i| f == id("corner", i)));
+            if !in_nav {
+                audio.play(if on_keyboard { "KeyboardMove" } else { "MoveSelection" }, 1.0);
+            }
         }
         self.ach.draw(ui, audio);
         if input.toggle_fullscreen {
@@ -1828,7 +1833,9 @@ impl Shell {
         // ScreenManager:DefaultFadeIn — slide in from +15% width and fade in over 0.5s (ease-out)
         let k = ease_out_quad((ui.time - t0) / 0.5);
         ui.alpha = k;
-        ui.push_translate(Vec2::new(0.15 * crate::ui::W * (1.0 - k), 0.0))
+        // v3 parents the screen to the 1720 px title-safe container, so 15 % is 258 px
+        let slide_w = if V3_ON.load(std::sync::atomic::Ordering::Relaxed) { SAFE.w } else { crate::ui::W };
+        ui.push_translate(Vec2::new(0.15 * slide_w * (1.0 - k), 0.0))
     }
 
     fn end_fade(&self, ui: &mut Ui, old: Vec2) {
@@ -2318,7 +2325,7 @@ impl Shell {
         }
         if v3 {
             if let Some((title, games, back)) = self.v3_see_all.clone() {
-                hint(ui, &glyph('X'), "SEE ALL");
+                hint(ui, &glyph('X'), &s::word(s::SEE_ALL));
                 if !blocked && input.has(Btn::X) {
                     self.open_carousel(ui, audio, &title, back, games);
                 }
@@ -2633,7 +2640,7 @@ impl Shell {
             // PriceText: orange label in the top-right corner
             let priced = v3 && matches!(item.price, Some(p) if p > 0);
             let text = match item.price {
-                Some(0) | None if v3 => s::word("Free"),
+                Some(0) | None if v3 => s::word(s::FREE),
                 Some(0) | None => "FREE".to_string(),
                 Some(p) => if v3 { fmt_num(p) } else { format!("R$ {}", fmt_num(p)) },
             };
@@ -3438,7 +3445,7 @@ impl Shell {
             }
             ui.pop_clip();
         };
-        let (t_mine, t_cat) = if v3 { (s::word("My Collection"), s::word("Catalog")) } else { ("MY OUTFITS".to_string(), "CATALOG".to_string()) };
+        let (t_mine, t_cat) = if v3 { (s::word(s::MY_COLLECTION), s::word("Catalog")) } else { ("MY OUTFITS".to_string(), "CATALOG".to_string()) };
         if outfits.is_empty() {
             row(self, ui, &t_cat, &catalog, right.y, 2, "avcat", false);
         } else if catalog.is_empty() {
@@ -3450,7 +3457,7 @@ impl Shell {
         // HintActionView: X = Equip, shown for owned items that are not being worn
         let can_equip = focused_item.as_ref().map(|i| i.owned && self.wearing_id != Some(i.id)).unwrap_or(false);
         if can_equip {
-            hint(ui, &glyph('X'), if v3 { "Swap Avatar" } else { "EQUIP" });
+            hint(ui, &glyph('X'), if v3 { s::SWAP_AVATAR } else { "EQUIP" });
         }
         hint_left(ui, &glyph('Y'), "AVATAR EDITOR");
         if blocked {
@@ -4321,7 +4328,7 @@ impl Shell {
                 }
                 2 => {
                     let edges = Vec2::new(self.cfg.overscan[0], self.cfg.overscan[1]);
-                    self.push(ui, Screen::Overscan { edges, shown: edges, last: -1.0 });
+                    self.push(ui, Screen::Overscan { edges, shown: edges, last: -1.0, accel: 1.0 });
                     audio.play("ScreenChange", 1.0);
                 }
                 4 => self.open_manage_pc(ui, audio),
@@ -4477,14 +4484,19 @@ impl Shell {
         ui.image(&glyph('X'), reset, WHITE, 1.0);
         ui.label("RESET", Font::Regular, BUTTON, Rect::new(reset.x + 70.0, reset.y - 3.0, 300.0, 65.0), Align::Start, Align::Center, WHITE, 1.0);
 
-        let Some(Screen::Overscan { edges, shown, last }) = self.stack.last_mut() else { return };
+        let Some(Screen::Overscan { edges, shown, last, accel }) = self.stack.last_mut() else { return };
         let dt = if *last < 0.0 { 0.0 } else { (ui.time - *last).min(0.1) };
         *last = ui.time;
         if !blocked {
             // right stick resizes continuously; the d-pad/arrows nudge 2px per step
             let rs = input.right_stick;
             if rs != Vec2::ZERO {
-                *edges = (*edges + Vec2::new(rs.x, rs.y) * 0.12 * dt).clamp(Vec2::splat(0.85), Vec2::ONE);
+                // Edges.lua: GamepadLinearToCurve(stick, 0.2) * accel * dt * 0.05, accel grows to 3 while held
+                *accel = (*accel + dt).min(3.0);
+                let c = Vec2::new(stick_curve(rs.x), stick_curve(-rs.y));
+                *edges = (*edges + c * *accel * dt * 0.05).clamp(Vec2::splat(0.85), Vec2::ONE);
+            } else {
+                *accel = 1.0;
             }
             let mut push = Vec2::ZERO;
             for b in &input.pressed {
@@ -4496,14 +4508,15 @@ impl Shell {
                     _ => {}
                 }
             }
-            *edges = (*edges + push * 2.0 / ui.screen).clamp(Vec2::splat(0.85), Vec2::ONE);
+            *edges = (*edges + push / Vec2::new(1920.0, 1080.0)).clamp(Vec2::splat(0.85), Vec2::ONE);
             if input.has(Btn::X) {
                 audio.play("ButtonPress", 1.0);
                 *edges = Vec2::splat(0.9);
+                *accel = 1.0;
             }
         }
-        // the frame glides toward the target instead of jumping
-        *shown += (*edges - *shown) * (1.0 - (-14.0 * dt).exp());
+        // the original has no glide: the frame jumps to the new size each step
+        *shown = *edges;
         let e = *edges;
         let shown = *shown;
         let size = Vec2::new(full.w, full.h) * shown;
@@ -5039,7 +5052,7 @@ impl Shell {
                 let c = Vec2::new(right - 232.0, bottom - 161.0);
                 ui.image_rotated("rbxasset://textures/loading/loadingCircle.png", c, Vec2::splat(175.0), now * std::f32::consts::TAU / 2.0, 1.0);
                 let dots = ((now - t0) / 0.2) as usize % 4;
-                ui.text(&format!("Loading{}", ".".repeat(dots)), Font::Regular, SMALL_TITLE, c.x - 52.0, c.y - SMALL_TITLE * 0.5, WHITE, 1.0);
+                ui.text(&format!("{}{}", s::LOADING, ".".repeat(dots)), Font::Regular, SMALL_TITLE, c.x - 52.0, c.y - SMALL_TITLE * 0.5, WHITE, 1.0);
             } else {
                 modern_loading(ui, full, &style, &name, &creator, thumb.as_deref(), icon.as_deref(), now);
             }
@@ -6104,8 +6117,18 @@ impl Shell {
                 let yes = Rect::new(dx, band.y + 690.0 - 50.0 - 64.0, cw, 64.0);
                 let sel = id("overlay", 2);
                 let no_sel = id("overlay", 9);
+                let v3_dialog = V3_ON.load(std::sync::atomic::Ordering::Relaxed);
+                let yes = if v3_dialog { Rect::new(yes.x, yes.y - 2.0, yes.w, 66.0) } else { yes };
                 let yf = ui.selectable(sel, yes);
-                if is_quit {
+                if is_quit && v3_dialog {
+                    let no = Rect::new(dx + cw + 20.0, yes.y, 320.0, 66.0);
+                    let nf = ui.selectable(no_sel, no);
+                    if !yf && !nf {
+                        ui.set_focus(no_sel);
+                    }
+                    rounded_button(ui, sel, yes, "YES");
+                    rounded_button(ui, no_sel, no, "NO");
+                } else if is_quit {
                     let no = Rect::new(dx + cw + 20.0, yes.y, 320.0, 64.0);
                     let nf = ui.selectable(no_sel, no);
                     if !yf && !nf {
@@ -6115,6 +6138,9 @@ impl Shell {
                     ui.label("YES", Font::Regular, BUTTON, yes, Align::Center, Align::Center, if yf { TEXT_SELECTED } else { WHITE }, 1.0);
                     ui.rect(no, if nf { BLUE_BUTTON } else { GREY_BUTTON }, 1.0);
                     ui.label("NO", Font::Regular, BUTTON, no, Align::Center, Align::Center, if nf { TEXT_SELECTED } else { WHITE }, 1.0);
+                } else if v3_dialog {
+                    ui.set_focus(sel);
+                    rounded_button(ui, sel, yes, yes_label);
                 } else {
                     ui.set_focus(sel);
                     ui.rect(yes, BLUE_BUTTON, 1.0);
@@ -6343,6 +6369,26 @@ fn button(ui: &mut Ui, sel: u64, r: Rect, label: &str, primary: bool) -> bool {
     ui.label(label, Font::Regular, BUTTON, r, Align::Center, Align::Center, if f { TEXT_SELECTED } else { WHITE }, 1.0);
     if f {
         ui.selection_box(r, 4.0);
+    }
+    ui.pressed(sel)
+}
+
+/// GamepadLinearToCurve for one stick axis with the 0.2 deadzone parameter used by Overscan Edges.
+fn stick_curve(a: f32) -> f32 {
+    let s = if a < 0.0 { -1.0 } else { 1.0 };
+    let u = (1.2 * (2.0 * a.abs() - 1.0) - 0.2).clamp(-1.0, 1.0);
+    let sv = if u >= 0.0 { 0.35 * u / (0.35 - u + 1.0) } else { -(0.8 * -u / (0.8 + u + 1.0)) };
+    ((sv * 0.5 + 0.5) * s).clamp(-1.0, 1.0)
+}
+
+/// Widgets/RoundedButton (1.616 dialogs): Button_1080 slice, white 20 % idle, blue with dark text when focused.
+fn rounded_button(ui: &mut Ui, sel: u64, r: Rect, label: &str) -> bool {
+    let f = ui.selectable(sel, r);
+    let (col, alpha) = if f { (BLUE_BUTTON, 1.0) } else { (WHITE, 0.2) };
+    ui.nine_slice("rbxasset://textures/ui/Shell/Buttons/Button_1080.png", r, [8.0, 8.0, 9.0, 9.0], col, alpha);
+    ui.label(label, Font::Regular, BUTTON, r, Align::Center, Align::Center, if f { TEXT_SELECTED } else { WHITE }, 1.0);
+    if f {
+        ui.nine_slice("rbxasset://textures/ui/Shell/Buttons/gr-item selector-8px corner.png", r.inset(-7.0), [32.0, 32.0, 62.0, 62.0], WHITE, 1.0);
     }
     ui.pressed(sel)
 }

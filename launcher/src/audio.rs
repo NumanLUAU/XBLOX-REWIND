@@ -48,6 +48,10 @@ pub struct Audio {
     pub loop_fading: bool,
     loop_fade: f32,
     loops: u32,
+    /// v3.0 sound mix: quieter MoveSelection and the 3 s eased music settle
+    pub v3: bool,
+    /// loop_fade value and start time of the running 3 s settle tween
+    settle: Option<(f32, Instant)>,
     /// false while the window is in the background: sounds and music are silent
     focused: bool,
 }
@@ -86,6 +90,8 @@ impl Audio {
             loop_fading: true,
             loop_fade: 1.0,
             loops: 0,
+            v3: false,
+            settle: None,
             focused: true,
         }
     }
@@ -106,6 +112,8 @@ impl Audio {
             loop_fading: false,
             loop_fade: 1.0,
             loops: 0,
+            v3: false,
+            settle: None,
             focused: true,
         }
     }
@@ -132,6 +140,8 @@ impl Audio {
             return;
         }
         let (Some(h), Some(d)) = (self.handle.as_ref(), self.data.get(name)) else { return };
+        // SoundManager sets MoveSelection to 0.35 in the 1.616 shell
+        let vol = if self.v3 && name == "MoveSelection" { vol * 0.35 } else { vol };
         if let Ok(src) = Decoder::new(Cursor::new(d.clone())) {
             let _ = h.play_raw(src.amplify(vol * self.sfx_volume).convert_samples());
         }
@@ -175,8 +185,18 @@ impl Audio {
             self.duck = (self.duck - step).max(self.duck_target);
         }
         // after the first play-through the theme settles to a quieter level over a few seconds
-        let fade_target = if self.loop_fading && self.loops > 0 { 0.45 } else { 1.0 };
-        self.loop_fade += (fade_target - self.loop_fade) * (dt / 4.0).min(1.0);
+        let settling = self.loop_fading && self.loops > 0;
+        if self.v3 && settling {
+            // the loop settles to 0.1 of 0.33 over 3 s, ease in-out
+            let (from, t0) = *self.settle.get_or_insert((self.loop_fade, Instant::now()));
+            let k = (t0.elapsed().as_secs_f32() / 3.0).min(1.0);
+            let e = if k < 0.5 { 2.0 * k * k } else { 1.0 - 2.0 * (1.0 - k) * (1.0 - k) };
+            self.loop_fade = from + (0.303 - from) * e;
+        } else {
+            self.settle = None;
+            let fade_target = if settling { 0.45 } else { 1.0 };
+            self.loop_fade += (fade_target - self.loop_fade) * (dt / 4.0).min(1.0);
+        }
         let Some(sink) = &self.music else { return };
         let level = if self.focused { 0.33 * self.music_volume * self.duck * self.loop_fade } else { 0.0 };
         sink.set_volume(level);
