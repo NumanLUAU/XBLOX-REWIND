@@ -432,6 +432,8 @@ pub struct Shell {
     pub cfg: Config,
     remember: bool,
     last_tab_focus: Option<u64>,
+    /// v3: a tab was opened and focus should land on the first element of its pane (time of the request)
+    pane_jump: Option<f32>,
     pane_focus: HashMap<usize, u64>,
     focus_memory: Vec<Option<u64>>,
     pub avatar_items: Option<Result<(Vec<AvatarItem>, Vec<AvatarItem>), String>>,
@@ -600,6 +602,7 @@ impl Shell {
             remember: cfg.remember_cookie,
             cfg,
             last_tab_focus: None,
+            pane_jump: None,
             pane_focus: HashMap::new(),
             focus_memory: Vec::new(),
             avatar_items: None,
@@ -2170,21 +2173,41 @@ impl Shell {
             }
         }
         if !blocked && !ui.focus_valid() && ui.selectable_count() > 0 {
-            ui.set_focus(self.last_tab_focus.unwrap_or(id("tab", self.tab as u64)));
+            // v3 returns to the open tab, the older docks to the last one they were on
+            ui.set_focus(if v3 { id("tab", self.tab as u64) } else { self.last_tab_focus.unwrap_or(id("tab", self.tab as u64)) });
         }
         if let Some(i) = tab_focused {
             self.last_tab_focus = Some(id("tab", i as u64));
-            // a mouse resting on a tab only highlights it; the tab opens on click
-            let hover_only = ui.hover_id == Some(id("tab", i as u64)) && !ui.pressed(id("tab", i as u64));
-            if i != self.tab && !hover_only {
-                self.tab = i;
-                self.tab_t0 = ui.time;
-                audio.play("ScreenChange", 1.0);
+            if v3 {
+                // XboxPrimaryNav: the D-pad only moves the ring; A (or a click) opens the tab and
+                // focus drops into its pane. A on the open tab does nothing.
+                if !blocked && i != self.tab && ui.pressed(id("tab", i as u64)) {
+                    self.tab = i;
+                    self.tab_t0 = ui.time;
+                    self.pane_jump = Some(ui.time);
+                    audio.play("ScreenChange", 1.0);
+                }
+            } else {
+                // a mouse resting on a tab only highlights it; the tab opens on click
+                let hover_only = ui.hover_id == Some(id("tab", i as u64)) && !ui.pressed(id("tab", i as u64));
+                if i != self.tab && !hover_only {
+                    self.tab = i;
+                    self.tab_t0 = ui.time;
+                    audio.play("ScreenChange", 1.0);
+                }
             }
         }
         if !blocked {
             let mut new_tab = None;
-            if input.has(Btn::LB) || input.has(Btn::RB) {
+            if v3 && (input.has(Btn::LB) || input.has(Btn::RB)) {
+                // CycleTabDock works from anywhere, does not wrap and lands in the pane
+                let k = shown.iter().position(|t| *t == self.tab).unwrap_or(0);
+                if input.has(Btn::LB) && k > 0 {
+                    new_tab = Some(shown[k - 1]);
+                } else if input.has(Btn::RB) && k + 1 < shown.len() {
+                    new_tab = Some(shown[k + 1]);
+                }
+            } else if input.has(Btn::LB) || input.has(Btn::RB) {
                 if tab_focused.is_none() {
                     // CycleTabDock: first bumper press returns focus to the dock
                     ui.set_focus(id("tab", self.tab as u64));
@@ -2200,7 +2223,12 @@ impl Shell {
             if let Some(t) = new_tab {
                 self.tab = t;
                 self.tab_t0 = ui.time;
-                ui.set_focus(id("tab", t as u64));
+                if v3 {
+                    self.pane_jump = Some(ui.time);
+                    ui.focus = None;
+                } else {
+                    ui.set_focus(id("tab", t as u64));
+                }
                 audio.play("ScreenChange", 1.0);
             }
             if input.has(Btn::B) && tab_focused.is_none() {
@@ -2244,12 +2272,22 @@ impl Shell {
         let pane = Rect::new(sa.x, sa.y + PANE_Y + if v3 { 30.0 } else { 0.0 }, sa.w, 0.786 * 1001.0);
         let old = self.fade(ui, self.tab_t0);
         self.v3_see_all = None;
+        let n0 = ui.item_count();
         match self.tab {
             0 => self.home_pane(ui, audio, pane, blocked),
             1 => self.avatar_pane(ui, audio, pane, blocked),
             2 => self.games_pane(ui, audio, pane, blocked),
             3 => self.social_pane(ui, audio, pane, blocked),
             _ => self.store_pane(ui, audio, pane, blocked),
+        }
+        // v3: land on the pane's first element; panes that load later get a second to show up
+        if let Some(t0) = self.pane_jump {
+            if let Some(first) = ui.item_id(n0) {
+                ui.set_focus(first);
+                self.pane_jump = None;
+            } else if ui.time - t0 > 1.0 {
+                self.pane_jump = None;
+            }
         }
         self.end_fade(ui, old);
         if let Some(f) = ui.focus {

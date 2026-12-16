@@ -500,6 +500,15 @@ impl Ui {
         self.last_focus_rect.get(&id).copied()
     }
 
+    /// Selectables registered so far this frame, and the id of the n-th one.
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn item_id(&self, n: usize) -> Option<u64> {
+        self.items.get(n).map(|i| i.0)
+    }
+
     pub fn selectable_count(&self) -> usize {
         self.prev_items.len()
     }
