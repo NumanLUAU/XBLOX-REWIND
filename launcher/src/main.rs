@@ -170,6 +170,26 @@ struct Debug {
     key_i: usize,
 }
 
+/// Turns the BigBloom emitters (the editor rooms' window glow) into one round glow. They spawn along their whole
+/// emitter part, which read as two or three hard blobs in a column, so spawn them from a single point instead,
+/// optionally moved to `at`, and thin the sprites so the clamped 2018 additive blend does not flatten them into a disc.
+fn round_glow(s: &mut Scene, at: Option<glam::Vec3>, size_k: f32) {
+    for e in s.emitters.iter_mut().filter(|e| e.size.first().map_or(false, |z| z.1 > 2.0)) {
+        s.parts[e.part].size = glam::Vec3::splat(0.05);
+        if let Some(p) = at {
+            s.parts[e.part].cf.pos = p;
+        }
+        for z in e.size.iter_mut() {
+            z.1 *= size_k;
+        }
+        e.rate *= gfx::tune("glow_rate", 0.6);
+        let k = gfx::tune("glow_alpha", 0.45);
+        for t in e.transparency.iter_mut() {
+            t.1 = 1.0 - (1.0 - t.1) * k;
+        }
+    }
+}
+
 fn own_hwnd(window: &Window) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match window.window_handle().ok()?.as_raw() {
@@ -399,7 +419,9 @@ impl App {
                 // keep the sparkles and the big window glow; the mid-size BigBloom discs read as grey bokeh on the ceiling
                 if let Some(s) = self.scene.as_mut() {
                     s.emitters.retain(|e| e.size.first().map_or(true, |z| z.1 < 0.5 || z.1 > 2.0));
-                    for e in &s.emitters { eprintln!("EMIT part={} tex={} size={:?} tr={:?} life={:?} rate={} emis={} zoff={} pos={:?} spd={:?}", e.part, e.texture, e.size, e.transparency, e.lifetime, e.rate, e.light_emission, e.z_offset, s.parts[e.part].cf.pos, e.speed); }
+                    // that emitter part sits behind the character's head while the real glow is the window to the left
+                    let window = glam::Vec3::new(gfx::tune("glow_x", 17.96), gfx::tune("glow_y", 5.5), gfx::tune("glow_z", -15.98));
+                    round_glow(s, Some(window), gfx::tune("glow_size", 1.7));
                 }
                 self.editor_stage = Some(rbxl::CFrame {
                     pos: glam::Vec3::new(15.276206, 3.71000099, -16.8211784),
@@ -413,9 +435,14 @@ impl App {
             let path = self.content.root.join("xboxassets").join("AvatarEditor.rbxl");
             self.load_scene_from(&path, Some("NewModel"));
             if let Some(s) = self.scene.as_mut() {
-                // Scene_PFX bloom sprites and near-invisible neon light shafts only read right with
-                // Roblox's own glow; here they wash the room out
-                s.emitters.clear();
+                // the big bloom discs were what washed this room out; the soft three-scale bloom now carries the
+                // window glow, so only the sparkles and the large glow sprites stay
+                if gfx::tune("keep21", 1.0) > 0.5 {
+                    s.emitters.retain(|e| e.size.first().map_or(true, |z| z.1 < 0.5 || z.1 > 2.0));
+                    round_glow(s, None, 1.0);
+                } else {
+                    s.emitters.clear();
+                }
                 // the room is indoors: no sun glare showing through the walls
                 s.sky.celestial = false;
                 for p in s.parts.iter_mut() {
@@ -424,7 +451,7 @@ impl App {
                     }
                 }
                 for l in s.lights.iter_mut() {
-                    l.brightness *= 0.5;
+                    l.brightness *= gfx::tune("light21", 0.9);
                 }
             }
             let dom = std::fs::read(&path).ok().and_then(|d| rbxl::parse(&d).ok());
@@ -791,6 +818,8 @@ impl App {
         }
         let era18 = self.editor_era18();
         let gfx = self.gfx.as_mut().unwrap();
+        // the indoor editor room spans a few dozen studs: a tight shadow window keeps edges from stair-stepping
+        gfx.shadow_radius = if self.editor_room { gfx::tune("shadow_r", 48.0) } else { 260.0 };
         for (key, res) in self.images.poll() {
             match res {
                 Ok(img) => {
@@ -814,7 +843,10 @@ impl App {
         if let (Some(scene), Some(_), true) = (self.scene.as_mut(), self.scene_started, self.editor_room) {
             scene.update(now, dt);
             let grade = if era18 { 0.35 } else { 0.0 };
-            fx = Some(if self.shell.cfg.background_filter { gfx::PostFx { clear: 0.62, bloom: 0.3, vignette: 0.45, base_grade: grade, ..gfx::PostFx::menu() } } else { gfx::PostFx { bloom: 0.3, vignette: 0.45, base_grade: grade, ..Default::default() } });
+            // the HDR pipeline already carries more contrast, so its edge shading stays lighter than the 2018 one
+            let vignette = gfx::tune("ed_vig", if self.shell.cfg.ui("Lighting") == "Before 2020" { 0.45 } else { 0.3 });
+            let bloom = gfx::tune("ed_bloom", 0.3);
+            fx = Some(if self.shell.cfg.background_filter { gfx::PostFx { clear: 0.62, bloom, vignette, base_grade: grade, ..gfx::PostFx::menu() } } else { gfx::PostFx { bloom, vignette, base_grade: grade, ..Default::default() } });
             cam = Some(if era18 {
                 // CharacterManager.handleCameraChange: LayoutInfo.CameraDefaultPosition looking at the torso;
                 // the console's CameraCenterScreenPosition is (0,0), so there is no extra yaw or pitch.

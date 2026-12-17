@@ -5,7 +5,7 @@
 // Roblox-style lighting, two models picked by Configure > Lighting (g.era.x):
 //   2018 ("Before 2020"): the engine's own formula. Ambient + sun * visibility + baked light grid
 //   (point/surface/spot lights and sky light live in a 3D texture, no N.L), all in gamma space,
-//   view-depth fog, Neon unlit with its glow mask in alpha.
+//   view-depth fog, Neon unlit.
 //   after 2020: ambient + outdoor ambient, per-pixel lights, radial fog (the earlier approximation).
 // Procedural studs/inlets and material patterns are shared.
 
@@ -22,16 +22,16 @@ struct Globals {
     sun_dir: vec4<f32>,        // w: brightness
     ambient: vec4<f32>,        // w: shadows on
     outdoor: vec4<f32>,        // w: light count
-    shift_top: vec4<f32>,
+    shift_top: vec4<f32>,      // w: window column edge falloff
     shift_bottom: vec4<f32>,
     fog_color: vec4<f32>,
     fog: vec4<f32>,            // start, end, sun visible, shadow texel
-    era: vec4<f32>,            // x: 2018 model, y: shadow strength
-    lamp0: vec4<f32>,          // sun colour (diffuse and specular)
-    lamp1: vec4<f32>,          // back light where N.L < 0
-    view_dir: vec4<f32>,
-    grid_scale: vec4<f32>,     // light grid: world * scale + offset = 0..1 inside
-    grid_offset: vec4<f32>,
+    era: vec4<f32>,            // x: 2018 model, y: shadow strength, z: editor character fill, w: editor character key
+    lamp0: vec4<f32>,          // sun colour (diffuse and specular); w: window column gain
+    lamp1: vec4<f32>,          // back light where N.L < 0; w: window column alpha
+    view_dir: vec4<f32>,       // w: Neon gain in the HDR model
+    grid_scale: vec4<f32>,     // light grid: world * scale + offset = 0..1 inside; w: light shaft half height
+    grid_offset: vec4<f32>,    // w: light shaft alpha gain
     grid_border: vec4<f32>,    // rgb light, a sun visibility outside the grid
     lights: array<Light, 48>,
 };
@@ -70,6 +70,7 @@ struct VOut {
     @location(7) @interpolate(flat) material: f32,
     @location(8) objn: vec3<f32>,
     @location(9) @interpolate(flat) size: vec3<f32>,
+    @location(10) @interpolate(flat) center: vec3<f32>,
 };
 
 @vertex
@@ -90,6 +91,7 @@ fn vs_main(v: VIn) -> VOut {
     o.extra = v.extra;
     o.material = v.scale_mat.w;
     o.size = abs(v.scale_mat.xyz);
+    o.center = model[3].xyz;
     return o;
 }
 
@@ -327,14 +329,26 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
     let fog18 = clamp((g.fog.y - depth) / max(g.fog.y - g.fog.x, 1.0), 0.0, 1.0);
 
     if (mat == 288u) {
-        if (era) {
-            // DefaultNeonFS: plain part colour. Alpha is the glow mask: opaque neon writes 1 - coverage,
-            // translucent neon returns coverage and the neon blend state turns it into 1 - coverage
-            let cov = fog18 * alpha;
-            return vec4<f32>(mix(g.fog_color.rgb, base, fog18), select(cov, 1.0 - cov, v.color.a > 0.998));
+        if (alpha < 0.5) {
+            // light shafts (near invisible neon cones): the engine's glow made them read, so give them a soft
+            // warm body that is strongest in the middle of the cone and at its source, and fades out below
+            let edge = pow(abs(dot(n, view)), 0.7);
+            if (v.size.y > 20.0) {
+                // the window's light columns (tall thin neon slabs): bright enough to bloom, soft at the sides and
+                // top and bottom, so the bloom pass melts them into one round glow
+                let side = pow(abs(dot(n, view)), g.shift_top.w);
+                let rise = exp(-pow((v.world.y - 5.5) / 3.5, 2.0));
+                return vec4<f32>(mix(base, vec3<f32>(1.0, 0.92, 0.75), 0.6) * g.lamp0.w, side * rise * g.lamp1.w);
+            }
+            let top = clamp(0.5 + (v.world.y - v.center.y) / (2.0 * g.grid_scale.w), 0.0, 1.0);
+            let a = min(alpha * g.grid_offset.w, 0.2) * edge * mix(0.3, 1.0, top);
+            return vec4<f32>(mix(base, vec3<f32>(1.0, 0.86, 0.56), 0.6), a);
         }
-        // Neon: self-lit and blooms
-        let c = base * 1.9 + vec3<f32>(0.15);
+        if (era) {
+            return vec4<f32>(mix(g.fog_color.rgb, base, fog18), alpha);
+        }
+        // Neon: self-lit and blooms; the gain stays modest so a cyan tube does not flood the menu background with blue
+        let c = base * g.view_dir.w + vec3<f32>(0.05);
         let dist = length(g.cam_pos.xyz - v.world);
         let fogf = clamp((dist - g.fog.x) / max(g.fog.y - g.fog.x, 1.0), 0.0, 1.0);
         return vec4<f32>(mix(c, g.fog_color.rgb, fogf * 0.7), alpha);
@@ -396,6 +410,16 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
         }
         c = base * light * occl + spec;
     }
+    if (v.extra.w == 1u) {
+        // the editor character: the window's warm key from the camera's upper left over a neutral fill.
+        // A moving figure has no business reading the baked light grid, which is what turned it orange or black.
+        let right = normalize(cross(g.view_dir.xyz, vec3<f32>(0.0, 1.0, 0.0)));
+        let key = normalize(-right * 0.7 + vec3<f32>(0.0, 0.45, 0.0) - g.view_dir.xyz * 0.8);
+        let wrap = clamp(dot(n, key) * 0.5 + 0.5, 0.0, 1.0);
+        let lit = vec3<f32>(g.era.z) + vec3<f32>(1.0, 0.9, 0.76) * (g.era.w * wrap * wrap);
+        let rim = pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 3.0) * 0.12;
+        c = base * occl * (lit + vec3<f32>(rim));
+    }
     if ((flags & 16u) != 0u) {
         let fres = 0.05 + 0.95 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 5.0);
         let rc = sky_color(reflect(-view, n)) * (0.75 + 0.25 * sh);
@@ -417,8 +441,7 @@ fn fs_main(v: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
     if (era) {
         c = mix(g.fog_color.rgb, c, fog18);
         // 8-bit framebuffer: nothing exceeds 1, which is also what keeps white walls from glowing
-        // opaque surfaces write alpha 1 (no glow mask) whatever their texture alpha was
-        return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), select(alpha, 1.0, v.color.a > 0.998));
+        return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     }
     let dist = length(g.cam_pos.xyz - v.world);
     let fogf = clamp((dist - g.fog.x) / max(g.fog.y - g.fog.x, 1.0), 0.0, 1.0);

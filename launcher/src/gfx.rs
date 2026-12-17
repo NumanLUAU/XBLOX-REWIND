@@ -25,6 +25,19 @@ const MSAA: u32 = 4;
 const SHADOW_SIZE: u32 = 2048;
 const MAX_LIGHTS: usize = 48;
 
+/// Debug knob: XBOX_TUNE="name=value,name=value" overrides a default without a rebuild.
+pub fn tune(name: &str, default: f32) -> f32 {
+    static KNOBS: std::sync::OnceLock<HashMap<String, f32>> = std::sync::OnceLock::new();
+    KNOBS
+        .get_or_init(|| {
+            let raw = std::env::var("XBOX_TUNE").unwrap_or_default();
+            raw.split(',').filter_map(|kv| kv.split_once('=')).filter_map(|(k, v)| Some((k.trim().to_string(), v.trim().parse().ok()?))).collect()
+        })
+        .get(name)
+        .copied()
+        .unwrap_or(default)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuLight {
@@ -46,12 +59,13 @@ struct Globals {
     shift_bottom: [f32; 4],
     fog_color: [f32; 4],
     fog: [f32; 4],
-    /// x: 1 = real 2018 lighting model, y: sun shadow strength
+    /// x: 1 = real 2018 lighting model, y: sun shadow strength, z: editor character fill, w: editor character key
     era: [f32; 4],
     lamp0: [f32; 4],
     lamp1: [f32; 4],
     view_dir: [f32; 4],
-    /// light grid: world -> texture coordinates are `pos * scale + offset`, outside uses `border`
+    /// light grid: world -> texture coordinates are `pos * scale + offset`, outside uses `border`;
+    /// scale.w is the half height of a light shaft, offset.w its alpha gain
     grid_scale: [f32; 4],
     grid_offset: [f32; 4],
     grid_border: [f32; 4],
@@ -104,6 +118,8 @@ struct CcParams {
     blur_mix: f32,
     tint: [f32; 4],
     bloom: [f32; 4],
+    /// weights of the three bloom scales, w: vignette floor (colour left at the darkest corner)
+    levels: [f32; 4],
 }
 
 pub struct PostFx {
@@ -214,8 +230,6 @@ pub struct Gfx {
     /// no back-face culling: the avatar, so the inside of hats, hair and sleeves shows
     scene_opaque_double: wgpu::RenderPipeline,
     scene_transparent_double: wgpu::RenderPipeline,
-    scene_neon: wgpu::RenderPipeline,
-    scene_neon_double: wgpu::RenderPipeline,
     terrain_pipe: wgpu::RenderPipeline,
     terrain_layout: wgpu::BindGroupLayout,
     terrain_buf: wgpu::Buffer,
@@ -247,6 +261,10 @@ pub struct Gfx {
     half_b: Target,
     quarter_a: Target,
     quarter_b: Target,
+    eighth_a: Target,
+    eighth_b: Target,
+    sixteenth_a: Target,
+    sixteenth_b: Target,
     post_layout: wgpu::BindGroupLayout,
     comp_layout: wgpu::BindGroupLayout,
     down_pipe: wgpu::RenderPipeline,
@@ -263,6 +281,8 @@ pub struct Gfx {
     ui_vb: wgpu::Buffer,
 
     pub shadows: bool,
+    /// half width in studs of the shadow map's window (the indoor editor room needs a tight one)
+    pub shadow_radius: f32,
     /// Configure > Lighting "Before 2020": the 2018 engine's lighting model and glow
     pub lighting18: bool,
     grid_tex: wgpu::Texture,
@@ -525,13 +545,6 @@ impl Gfx {
         let scene_transparent = mk_scene(Some(wgpu::BlendState::ALPHA_BLENDING), false, Some(wgpu::Face::Back));
         let scene_opaque_double = mk_scene(None, true, None);
         let scene_transparent_double = mk_scene(Some(wgpu::BlendState::ALPHA_BLENDING), false, None);
-        // translucent Neon: colour blends normally, the glow mask in alpha keeps (1 - coverage) per layer
-        let neon_blend = wgpu::BlendState {
-            color: wgpu::BlendState::ALPHA_BLENDING.color,
-            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-        };
-        let scene_neon = mk_scene(Some(neon_blend), false, Some(wgpu::Face::Back));
-        let scene_neon_double = mk_scene(Some(neon_blend), false, None);
 
         // >> terrain
         let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -746,6 +759,8 @@ impl Gfx {
                 tex_entry(1, FLOAT, wgpu::TextureViewDimension::D2),
                 tex_entry(2, FLOAT, wgpu::TextureViewDimension::D2),
                 uniform_entry(3, wgpu::ShaderStages::FRAGMENT),
+                tex_entry(4, FLOAT, wgpu::TextureViewDimension::D2),
+                tex_entry(5, FLOAT, wgpu::TextureViewDimension::D2),
             ],
         });
         let post_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&post_layout], push_constant_ranges: &[] });
@@ -777,7 +792,7 @@ impl Gfx {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let post_bufs = (0..8)
+        let post_bufs = (0..16)
             .map(|_| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("post params"),
@@ -871,6 +886,10 @@ impl Gfx {
             half_b: target(&device, w / 2, h / 2, HDR, "half b"),
             quarter_a: target(&device, w / 4, h / 4, HDR, "q a"),
             quarter_b: target(&device, w / 4, h / 4, HDR, "q b"),
+            eighth_a: target(&device, w / 8, h / 8, HDR, "e a"),
+            eighth_b: target(&device, w / 8, h / 8, HDR, "e b"),
+            sixteenth_a: target(&device, w / 16, h / 16, HDR, "s a"),
+            sixteenth_b: target(&device, w / 16, h / 16, HDR, "s b"),
             device,
             queue,
             config,
@@ -885,8 +904,6 @@ impl Gfx {
             scene_transparent,
             scene_opaque_double,
             scene_transparent_double,
-            scene_neon,
-            scene_neon_double,
             terrain_pipe,
             terrain_layout,
             terrain_buf,
@@ -922,6 +939,7 @@ impl Gfx {
             ui_textures: Vec::new(),
             ui_vb,
             shadows: true,
+            shadow_radius: 260.0,
             lighting18: true,
             grid_tex,
             grid_state: None,
@@ -972,6 +990,10 @@ impl Gfx {
         self.half_b = target(&self.device, w / 2, h / 2, HDR, "half b");
         self.quarter_a = target(&self.device, w / 4, h / 4, HDR, "q a");
         self.quarter_b = target(&self.device, w / 4, h / 4, HDR, "q b");
+        self.eighth_a = target(&self.device, w / 8, h / 8, HDR, "e a");
+        self.eighth_b = target(&self.device, w / 8, h / 8, HDR, "e b");
+        self.sixteenth_a = target(&self.device, w / 16, h / 16, HDR, "s a");
+        self.sixteenth_b = target(&self.device, w / 16, h / 16, HDR, "s b");
     }
 
     // >> resources
@@ -1373,8 +1395,8 @@ impl Gfx {
         let sun_visible = if sun.y > -0.05 { 1.0 } else { 0.0 };
 
         // shadow camera fitted around the area in front of the viewer, snapped to texels
-        let radius = 260.0;
-        let center = eye + look * 160.0;
+        let radius = self.shadow_radius;
+        let center = eye + look * (radius * 0.6);
         let light_view = Mat4::look_to_rh(Vec3::ZERO, -sun, if sun.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y });
         let mut c_ls = light_view.transform_point3(center);
         let texel = radius * 2.0 / SHADOW_SIZE as f32;
@@ -1443,8 +1465,8 @@ impl Gfx {
             let off = -origin * sc;
             grid_offset = [off.x, off.y, off.z, 0.0];
         }
-        // the 2018 rooms author Ambient 0 and rely on the engine's fill; a floor keeps characters from going flat
-        let amb = if self.lighting18 { lighting.ambient.max(Vec3::new(0.26, 0.23, 0.2)) } else { lighting.ambient };
+        // the 2018 rooms author Ambient 0 and rely on the engine's fill; a neutral floor keeps the rug white and characters from going flat
+        let amb = if self.lighting18 { lighting.ambient.max(Vec3::splat(tune("amb18", 0.34))) } else { lighting.ambient };
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             shadow_mat: shadow_mat.to_cols_array_2d(),
@@ -1452,16 +1474,16 @@ impl Gfx {
             sun_dir: [sun.x, sun.y, sun.z, lighting.brightness],
             ambient: [amb.x, amb.y, amb.z, if shadows_on { 1.0 } else { 0.0 }],
             outdoor: [lighting.outdoor_ambient.x, lighting.outdoor_ambient.y, lighting.outdoor_ambient.z, lights.len() as f32],
-            shift_top: lighting.shift_top.extend(0.0).into(),
+            shift_top: lighting.shift_top.extend(tune("col_pow", 1.2)).into(),
             shift_bottom: lighting.shift_bottom.extend(0.0).into(),
             fog_color: lighting.fog_color.extend(1.0).into(),
             fog: [lighting.fog_start, lighting.fog_end, sun_visible, 1.0 / SHADOW_SIZE as f32],
-            era: [if self.lighting18 { 1.0 } else { 0.0 }, if shadows_on { 1.0 } else { 0.0 }, 0.0, 0.0],
-            lamp0: lamp0.extend(0.0).into(),
-            lamp1: lighting.shift_bottom.extend(0.0).into(),
-            view_dir: [look.x, look.y, look.z, 0.0],
-            grid_scale,
-            grid_offset,
+            era: [if self.lighting18 { 1.0 } else { 0.0 }, if shadows_on { 1.0 } else { 0.0 }, tune("av_fill", 0.4), tune("av_key", 0.62)],
+            lamp0: lamp0.extend(tune("col_gain", 2.5)).into(),
+            lamp1: lighting.shift_bottom.extend(tune("col_alpha", 0.45)).into(),
+            view_dir: [look.x, look.y, look.z, tune("neon21", 1.3)],
+            grid_scale: [grid_scale[0], grid_scale[1], grid_scale[2], tune("shaft_h", 4.5)],
+            grid_offset: [grid_offset[0], grid_offset[1], grid_offset[2], tune("shaft_gain", 3.5)],
             grid_border: [lighting.outdoor_ambient.x, lighting.outdoor_ambient.y, lighting.outdoor_ambient.z, 1.0],
             lights: glights,
         };
@@ -1516,7 +1538,8 @@ impl Gfx {
                 m: model.to_cols_array_2d(),
                 scale_mat: [scale.x, scale.y, scale.z, p.material as f32],
                 color: [p.color.x, p.color.y, p.color.z, p.alpha],
-                extra: [p.surfaces, flags, p.reflectance.to_bits(), 0],
+                // w marks the editor character, which gets its own key and fill light
+                extra: [p.surfaces, flags, p.reflectance.to_bits(), is_extra as u32],
             };
             if p.alpha < 0.999 || p.material == 1568 {
                 transparent.push(((p.cf.pos - eye).length_squared(), key, tex, inst, is_extra));
@@ -1721,13 +1744,7 @@ impl Gfx {
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
             for (k, t) in transparent.iter().enumerate() {
-                let neon = self.lighting18 && t.3.scale_mat[3] as u32 == 288;
-                pass.set_pipeline(match (neon, t.4) {
-                    (true, true) => &self.scene_neon_double,
-                    (true, false) => &self.scene_neon,
-                    (false, true) => &self.scene_transparent_double,
-                    (false, false) => &self.scene_transparent,
-                });
+                pass.set_pipeline(if t.4 { &self.scene_transparent_double } else { &self.scene_transparent });
                 if let Some(MeshState::Ready(m)) = self.meshes.get(&t.1) {
                     let bg = t.2.and_then(|x| self.textures.get(x)).and_then(|x| x.as_ref()).unwrap_or(&self.white);
                     pass.set_bind_group(1, bg, &[]);
@@ -1884,11 +1901,17 @@ impl Gfx {
         }
         // bloom from bright pixels; the 2018 pipeline is clamped to 1.0 so its threshold sits lower
         let threshold = if self.lighting18 { 0.8 } else { 1.0 };
-        // wide sigma so a clipped window part melts into a halo instead of a hard-edged white shape
-        let bloom_sigma = 10.0;
+        // three scales (about 12, 40 and 130 px at 1080p) so a clipped window pane melts into one round halo
+        let sig = [tune("bloom_sq", 3.0), tune("bloom_se", 4.0), tune("bloom_ss", 4.0)];
         self.post_pass(enc, &self.down_pipe, &self.half_a, &self.quarter_a, 3, p(&self.half_a, [0.0, 0.0], 0.0, threshold));
-        self.post_pass(enc, &self.blur_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], bloom_sigma, 0.0));
-        self.post_pass(enc, &self.blur_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], bloom_sigma, 0.0));
+        self.post_pass(enc, &self.blur_pipe, &self.quarter_a, &self.quarter_b, 4, p(&self.quarter_a, [1.0, 0.0], sig[0], 0.0));
+        self.post_pass(enc, &self.blur_pipe, &self.quarter_b, &self.quarter_a, 5, p(&self.quarter_b, [0.0, 1.0], sig[0], 0.0));
+        self.post_pass(enc, &self.down_pipe, &self.quarter_a, &self.eighth_a, 7, p(&self.quarter_a, [0.0, 0.0], 0.0, 0.0));
+        self.post_pass(enc, &self.blur_pipe, &self.eighth_a, &self.eighth_b, 8, p(&self.eighth_a, [1.0, 0.0], sig[1], 0.0));
+        self.post_pass(enc, &self.blur_pipe, &self.eighth_b, &self.eighth_a, 9, p(&self.eighth_b, [0.0, 1.0], sig[1], 0.0));
+        self.post_pass(enc, &self.down_pipe, &self.eighth_a, &self.sixteenth_a, 10, p(&self.eighth_a, [0.0, 0.0], 0.0, 0.0));
+        self.post_pass(enc, &self.blur_pipe, &self.sixteenth_a, &self.sixteenth_b, 11, p(&self.sixteenth_a, [1.0, 0.0], sig[2], 0.0));
+        self.post_pass(enc, &self.blur_pipe, &self.sixteenth_b, &self.sixteenth_a, 12, p(&self.sixteenth_b, [0.0, 1.0], sig[2], 0.0));
 
         let cc = CcParams {
             brightness: fx.brightness,
@@ -1897,6 +1920,7 @@ impl Gfx {
             blur_mix: if sigma_half > 0.3 { (sigma_half / 1.5).min(1.0) } else { 0.0 },
             tint: fx.tint.extend(1.0).into(),
             bloom: [fx.bloom, fx.clear, fx.vignette, fx.base_grade],
+            levels: [tune("bloom_wq", 0.35), tune("bloom_we", 0.45), tune("bloom_ws", 0.45), tune("vig_floor", 0.4)],
         };
         self.queue.write_buffer(&self.cc_buf, 0, bytemuck::bytes_of(&cc));
         self.queue.write_buffer(&self.post_bufs[6], 0, bytemuck::bytes_of(&p(&self.hdr, [0.0, 0.0], 0.0, 0.0)));
@@ -1917,6 +1941,8 @@ impl Gfx {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.half_a.view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.quarter_a.view) },
                 wgpu::BindGroupEntry { binding: 3, resource: self.cc_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.eighth_a.view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.sixteenth_a.view) },
             ],
         });
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {

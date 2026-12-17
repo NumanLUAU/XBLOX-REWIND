@@ -21,6 +21,7 @@ struct CC {
     blur_mix: f32,
     tint: vec4<f32>,
     bloom: vec4<f32>,
+    levels: vec4<f32>,
 };
 
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -80,6 +81,8 @@ fn fs_blur(v: VOut) -> @location(0) vec4<f32> {
 @group(1) @binding(1) var blur_tex: texture_2d<f32>;
 @group(1) @binding(2) var bloom_tex: texture_2d<f32>;
 @group(1) @binding(3) var<uniform> cc: CC;
+@group(1) @binding(4) var bloom_e_tex: texture_2d<f32>;
+@group(1) @binding(5) var bloom_s_tex: texture_2d<f32>;
 
 fn dither(pos: vec2<f32>) -> f32 {
     return fract(sin(dot(pos, vec2<f32>(12.9898, 78.233))) * 43758.5453) / 255.0;
@@ -97,8 +100,11 @@ fn fs_composite(v: VOut) -> @location(0) vec4<f32> {
         m = smoothstep(cc.bloom.y * 0.45, cc.bloom.y, d);
     }
     var c = mix(sharp, blurred, cc.blur_mix * m);
-    // one soft bloom for every era: blurred bright pass added on top, no streaks
-    c = c + textureSampleLevel(bloom_tex, smp, v.uv, 0.0).rgb * cc.bloom.x * vec3<f32>(1.0, 0.94, 0.84);
+    // one soft bloom for every era: three blur scales of the bright pass added on top, no streaks
+    let glow = textureSampleLevel(bloom_tex, smp, v.uv, 0.0).rgb * cc.levels.x
+        + textureSampleLevel(bloom_e_tex, smp, v.uv, 0.0).rgb * cc.levels.y
+        + textureSampleLevel(bloom_s_tex, smp, v.uv, 0.0).rgb * cc.levels.z;
+    c = c + glow * cc.bloom.x * vec3<f32>(1.0, 0.94, 0.84);
     // scene grade that also reaches the clear middle (editor ColorCorrection: contrast .35, saturation .175)
     let l0 = dot(c, vec3<f32>(0.299, 0.587, 0.114));
     c = mix(vec3<f32>(l0), c, 1.0 + cc.bloom.w * 0.5);
@@ -112,8 +118,9 @@ fn fs_composite(v: VOut) -> @location(0) vec4<f32> {
     c = c * cc.tint.rgb;
     c = mix(raw, c, m);
     // edge shading (the editor's EdgeShading vignette): warm dark corners, clear in the middle
-    let vig = smoothstep(0.55, 1.15, length((v.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.2, 1.0)) * 1.55);
-    c = mix(c, c * vec3<f32>(1.0, 0.894, 0.796) * 0.35, vig * cc.bloom.z);
+    let vr = length((v.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.2, 1.0)) * 1.55;
+    let vig = smoothstep(0.6, 1.3, vr);
+    c = mix(c, c * vec3<f32>(1.0, 0.894, 0.796) * cc.levels.w, vig * vig * cc.bloom.z);
     // the 2018 engine has no dither; keep the noise zero-mean so it cannot lift the blacks
     c = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) + dither(v.clip.xy) - 0.5 / 255.0;
     return vec4<f32>(c, 1.0);

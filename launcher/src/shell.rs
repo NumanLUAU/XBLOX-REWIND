@@ -3379,9 +3379,12 @@ impl Shell {
         }
         let t = ui.time;
         let fade_k = ((t - self.avatar_fade.0) / 0.75).clamp(0.0, 1.0);
-        let glow_a = 0.4 * if self.avatar_fade.1.is_some() { ease_in_out_quad(fade_k) } else { 1.0 };
-        ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowBase.png", img.center(), Vec2::new(1015.0, 1002.0) * k, (t * 2.0 * 6.0).to_radians(), glow_a);
-        ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowTop.png", img.center(), Vec2::new(1026.0, 1009.0) * k, (t * -0.5 * 6.0).to_radians(), glow_a);
+        let fade = if self.avatar_fade.1.is_some() { ease_in_out_quad(fade_k) } else { 1.0 };
+        // the spiked top glow is the visible ray pattern, so it stays far fainter than the soft base
+        let glow_base = crate::gfx::tune("halo_base", 0.24) * fade;
+        let glow_top = crate::gfx::tune("halo_top", 0.04) * fade;
+        ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowBase.png", img.center(), Vec2::new(1015.0, 1002.0) * k, (t * 2.0 * 6.0).to_radians(), glow_base);
+        ui.image_rotated("rbxasset://textures/ui/Shell/Images/CharacterGlow/CharacterGlowTop.png", img.center(), Vec2::new(1026.0, 1009.0) * k, (t * -0.5 * 6.0).to_radians(), glow_top);
         {
             match self.avatar_full.clone() {
                 Some(u) if !u.is_empty() => {
