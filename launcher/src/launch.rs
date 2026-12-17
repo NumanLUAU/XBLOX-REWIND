@@ -105,8 +105,7 @@ pub fn player_pids() -> Vec<u32> {
 pub fn kill(pid: u32) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).creation_flags(0x0800_0000).output();
+        crate::winapi::terminate(pid);
     }
 }
 
@@ -181,9 +180,7 @@ pub const GITHUB_URL: &str = "https://github.com/NumanLUAU/XBLOX-REWIND";
 pub fn open_url(url: &str) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console flashing over the menu
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).creation_flags(0x0800_0000).spawn();
+        let _ = open::that_detached(url);
     }
     #[cfg(not(windows))]
     {
@@ -195,21 +192,8 @@ pub fn open_url(url: &str) {
 pub fn registered_handler() -> Option<String> {
     #[cfg(windows)]
     {
-        for key in [r"HKCU\Software\Classes\roblox-player\shell\open\command", r"HKCR\roblox-player\shell\open\command"] {
-            use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW: no console flashing over the menu
-            let out = std::process::Command::new("reg").args(["query", key, "/ve"]).creation_flags(0x0800_0000).output().ok()?;
-            if !out.status.success() {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if let Some(i) = line.find("REG_SZ") {
-                    return Some(line[i + 6..].trim().to_string());
-                }
-            }
-        }
-        None
+        crate::winapi::reg_string_hkcu(r"Software\Classes\roblox-player\shell\open\command", "")
+            .or_else(|| crate::winapi::reg_string_hkcr(r"roblox-player\shell\open\command", ""))
     }
     #[cfg(not(windows))]
     {

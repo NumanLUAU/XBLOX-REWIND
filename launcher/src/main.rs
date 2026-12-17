@@ -5,6 +5,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+#[cfg(windows)]
+mod winapi;
 mod achievements;
 mod assets;
 mod avatar;
@@ -397,6 +399,7 @@ impl App {
                 // keep the sparkles and the big window glow; the mid-size BigBloom discs read as grey bokeh on the ceiling
                 if let Some(s) = self.scene.as_mut() {
                     s.emitters.retain(|e| e.size.first().map_or(true, |z| z.1 < 0.5 || z.1 > 2.0));
+                    for e in &s.emitters { eprintln!("EMIT part={} tex={} size={:?} tr={:?} life={:?} rate={} emis={} zoff={} pos={:?} spd={:?}", e.part, e.texture, e.size, e.transparency, e.lifetime, e.rate, e.light_emission, e.z_offset, s.parts[e.part].cf.pos, e.speed); }
                 }
                 self.editor_stage = Some(rbxl::CFrame {
                     pos: glam::Vec3::new(15.276206, 3.71000099, -16.8211784),

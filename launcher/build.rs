@@ -12,6 +12,10 @@ fn main() {
     res.set_icon("assets/branding/app.ico");
     res.set("ProductName", "XBLOX: REWIND");
     res.set("FileDescription", "XBLOX: REWIND");
+    res.set("CompanyName", "NumanLUAU");
+    res.set("OriginalFilename", "XbloxRewind.exe");
+    res.set("InternalName", "XbloxRewind");
+    res.set("LegalCopyright", "Open source, github.com/NumanLUAU/XBLOX-REWIND");
     if let Err(e) = res.compile() {
         println!("cargo:warning=could not embed the exe icon: {e}");
     }

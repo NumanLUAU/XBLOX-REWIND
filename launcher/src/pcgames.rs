@@ -206,16 +206,11 @@ pub fn fmt_date(unix: u64) -> String {
 fn steam_root() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        if let Ok(o) = std::process::Command::new("reg").args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"]).creation_flags(0x0800_0000).output() {
-            let text = String::from_utf8_lossy(&o.stdout).to_string();
-            if let Some(line) = text.lines().find(|l| l.contains("SteamPath")) {
-                if let Some(p) = line.split("REG_SZ").nth(1) {
-                    let p = PathBuf::from(p.trim());
-                    if p.exists() {
-                        return Some(p);
-                    }
-                }
+        // read the key directly: no child process, nothing for a behaviour scanner to flag
+        if let Some(p) = crate::winapi::reg_string_hkcu(r"Software\Valve\Steam", "SteamPath") {
+            let p = PathBuf::from(p);
+            if p.exists() {
+                return Some(p);
             }
         }
     }
@@ -615,21 +610,7 @@ pub fn reset_icon(universe: u64) {
 pub fn pick_file(title: &str, filter: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let script = format!(
-            r#"Add-Type -AssemblyName System.Windows.Forms
-$o = New-Object Windows.Forms.Form -Property @{{ TopMost = $true; ShowInTaskbar = $false; Opacity = 0; StartPosition = 'CenterScreen' }}
-$o.Show()
-$d = New-Object Windows.Forms.OpenFileDialog
-$d.Title = '{}'; $d.Filter = '{}'
-if ($d.ShowDialog($o) -eq 'OK') {{ Write-Output $d.FileName }}
-$o.Close()"#,
-            title.replace('\'', ""),
-            filter.replace('\'', "")
-        );
-        let o = std::process::Command::new("powershell").args(["-NoProfile", "-STA", "-Command", &script]).creation_flags(0x0800_0000).output().ok()?;
-        let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        return if p.is_empty() { None } else { Some(p) };
+        return crate::winapi::open_file_dialog(title, filter);
     }
     #[cfg(not(windows))]
     {
