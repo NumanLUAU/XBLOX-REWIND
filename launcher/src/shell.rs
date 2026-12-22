@@ -240,8 +240,10 @@ impl Tw {
     }
 }
 const TAB_Y: f32 = 0.132 * 1001.0;
-// kept at the recorded caps size: the 32.4 title-case size from the code is not applied while labels stay uppercase
-const V3_TAB_TEXT: f32 = 28.0;
+// ThemeProvider Header1: SourceSansBold, 1.6875 x 19.2
+const V3_TAB_TEXT: f32 = 32.4;
+// GlobalNavLayout: tabs and the option buttons share one centre line, 0.132 of the title-safe height down
+const V3_NAV_Y: f32 = SAFE.y + 0.132 * 1001.0;
 
 const TABS: [&str; 5] = ["HOME", "AVATAR", "GAMES", "FRIENDS", "ROBUX"];
 const DISPLAY_FRIEND_COUNT: usize = 15;
@@ -414,6 +416,8 @@ pub struct Shell {
     wearing: Option<Vec<(u64, String, String)>>,
     tab: usize,
     tab_t0: f32,
+    /// v3 tab that A went down on; the tab opens when A comes back up on it (Interactable.Activated)
+    tab_a_down: Option<usize>,
     /// standalone mode (PC Games = On) is set up
     pc_only_active: bool,
     games_scroll: f32,
@@ -588,6 +592,7 @@ impl Shell {
             wearing: None,
             tab: 0,
             tab_t0: 0.0,
+            tab_a_down: None,
             pc_only_active: false,
             games_scroll: 0.0,
             v3_see_all: None,
@@ -962,7 +967,9 @@ impl Shell {
         let tx = self.tx.clone();
         spawn(&self.tx, move || {
             let friends = s.friends(u.id).unwrap_or_default();
-            let ids: Vec<u64> = friends.iter().map(|f| f.id).collect();
+            // the v3 Avatar tab shows the signed-in user's own headshot too
+            let mut ids: Vec<u64> = friends.iter().map(|f| f.id).collect();
+            ids.push(u.id);
             if !ids.is_empty() {
                 if let Ok(h) = s.headshots(&ids) {
                     let _ = tx.send(Msg::Headshots(h));
@@ -2137,7 +2144,7 @@ impl Shell {
         // TabDock: items sized to text + 20, 30px apart
         let mut x = sa.x;
         let mut tab_rects = Vec::new();
-        let tab_names: Vec<String> = TABS.iter().map(|t| s::word(t)).collect();
+        let mut tab_names: Vec<String> = TABS.iter().map(|t| s::word(t)).collect();
         let shown = self.visible_tabs();
         if !shown.contains(&self.tab) {
             self.tab = 0;
@@ -2157,18 +2164,20 @@ impl Shell {
         // v3.0 (the scrapped 2023 Series X/S menu): icon pills instead of plain text
         let v3 = self.cfg.ui("Version") >= "v3.0";
         if v3 {
+            // TabDock titles come straight from the locale: title case, Games is Discover (not the Uppercase Words option)
+            tab_names = ["Home", "Avatar", "Discover", "Friends", "Robux"].map(String::from).to_vec();
             // IconTabGroup: the first item starts 18 px in (9 padding + 9 half-gap), 11 px between items
             let mut px = sa.x + 18.0;
             for i in 0..tab_names.len() {
                 if !shown.contains(&i) {
-                    tab_rects[i] = Rect::new(px, sa.y + 64.0, 0.0, 52.0);
+                    tab_rects[i] = Rect::new(px, V3_NAV_Y - 27.0, 0.0, 54.0);
                 }
             }
             // laid out in display order, which is not the TABS order
             for &i in &shown {
                 let name = &tab_names[i];
-                let w = 88.0 + ui.measure(&name.to_uppercase(), Font::Bold, V3_TAB_TEXT);
-                tab_rects[i] = Rect::new(px, sa.y + 74.0, w, 54.0);
+                let w = 88.0 + ui.measure(name, Font::Bold, V3_TAB_TEXT);
+                tab_rects[i] = Rect::new(px, V3_NAV_Y - 27.0, w, 54.0);
                 px += w + 29.0;
             }
         }
@@ -2183,12 +2192,23 @@ impl Shell {
             // v3 returns to the open tab, the older docks to the last one they were on
             ui.set_focus(if v3 { id("tab", self.tab as u64) } else { self.last_tab_focus.unwrap_or(id("tab", self.tab as u64)) });
         }
+        if tab_focused.is_none() && input.released.contains(&Btn::A) {
+            self.tab_a_down = None;
+        }
         if let Some(i) = tab_focused {
             self.last_tab_focus = Some(id("tab", i as u64));
             if v3 {
                 // XboxPrimaryNav: the D-pad only moves the ring; A (or a click) opens the tab and
                 // focus drops into its pane. A on the open tab does nothing.
-                if !blocked && i != self.tab && ui.pressed(id("tab", i as u64)) {
+                // A opens on release (a click opens at once); A on the open tab does nothing
+                let mut open = !blocked && input.clicked && ui.pressed(id("tab", i as u64));
+                if input.has(Btn::A) {
+                    self.tab_a_down = Some(i);
+                }
+                if input.released.contains(&Btn::A) {
+                    open |= !blocked && self.tab_a_down.take() == Some(i);
+                }
+                if open && i != self.tab {
                     self.tab = i;
                     self.tab_t0 = ui.time;
                     self.pane_jump = Some(ui.time);
@@ -2250,7 +2270,9 @@ impl Shell {
                 continue;
             }
             if v3 {
-                self.v3_pill(ui, i, name, *r, i == self.tab, tab_focused == Some(i));
+                    // SelectedPressed: the overlay stays for as long as A (or the mouse button) is held on the tab
+                let held = tab_focused == Some(i) && (input.held_a || (input.mouse_down && ui.hover_id == Some(id("tab", i as u64))));
+                self.v3_pill(ui, i, name, *r, i == self.tab, tab_focused == Some(i), held, shown.first() == Some(&i));
                 continue;
             }
             let col = if i == self.tab { WHITE } else { BLUE_TEXT };
@@ -2261,7 +2283,7 @@ impl Shell {
                 ui.rect(Rect::new(r.x, r.y + r.h + 14.0, r.w, 4.0), TAB_UNDERLINE, 1.0);
             }
         }
-        if let Some(i) = tab_focused {
+        if let Some(i) = tab_focused.filter(|_| !v3) {
             if !blocked && ui.pressed(id("tab", i as u64)) {
                 audio.play("ButtonPress", 1.0);
                 // a click only opens the tab; the pointer, not the focus, picks what comes next
@@ -2274,7 +2296,7 @@ impl Shell {
         }
 
         if v3 {
-            self.v3_corner(ui, audio, blocked);
+            self.v3_corner(ui, input, audio, blocked);
         }
         let pane = Rect::new(sa.x, sa.y + PANE_Y + if v3 { 30.0 } else { 0.0 }, sa.w, 0.786 * 1001.0);
         let old = self.fade(ui, self.tab_t0);
@@ -2395,7 +2417,7 @@ impl Shell {
                 ui.rect(r, GREY_BUTTON, 1.0);
                 ui.image("rbxasset://textures/ui/Shell/Icons/GamePlusIcon.png", Rect::new(r.x + r.w * 0.5 - 51.0, r.y + r.h * 0.5 - 51.0, 102.0, 102.0), WHITE, 1.0);
                 if popup {
-                    popup_text(ui, sel, r, s::MORE_GAMES);
+                    popup_text(ui, sel, r, if self.cfg.ui("Version") >= "v3.0" { s::MORE_EXPERIENCES } else { s::MORE_GAMES });
                 }
             }
         }
@@ -4675,42 +4697,49 @@ impl Shell {
         }
     }
 
-    /// One v3.0 tab, measured from the reference recording: the open tab is a dark gray pill; the
-    /// focused one gets a 3px white ring 9px outside it, with a brighter gradient travelling round.
-    fn v3_pill(&self, ui: &mut Ui, i: usize, name: &str, r: Rect, selected: bool, focused: bool) {
-        // the recording: the ring is in within ~2 frames at 15 fps, the fill takes ~4
-        let (ring_a, fill_a) = v3_anim(i as u64, focused, selected, ui.time);
-        // IconTab: only the open tab is filled (white at 0.2); a focused tab that is not open shows the ring alone
-        if fill_a > 0.01 {
-            ui.pill(r, WHITE, 0.2 * fill_a);
+    /// One v3.0 tab (UIBlox IconTab): the open tab is a white 0.2 pill, the focused one gets a 3 px ring
+    /// 9 px outside it, and A held tints the whole 72 px item.
+    #[allow(clippy::too_many_arguments)]
+    fn v3_pill(&self, ui: &mut Ui, i: usize, name: &str, r: Rect, selected: bool, focused: bool, held: bool, first: bool) {
+        // React state flips without a tween: fill and ring appear and vanish at once
+        if selected {
+            ui.pill(r, WHITE, 0.2);
         }
-        // pressed state covers the whole 72 px item in Flint
-        if ui.pressed(id("tab", i as u64)) {
-            ui.pill(Rect::new(r.x - 9.0, r.y - 9.0, r.w + 18.0, r.h + 18.0), [57.0 / 255.0, 59.0 / 255.0, 61.0 / 255.0], 0.5);
+        let item = Rect::new(r.x - 9.0, r.y - 9.0, r.w + 18.0, r.h + 18.0);
+        if held {
+            ui.pill(item, [57.0 / 255.0, 59.0 / 255.0, 61.0 / 255.0], 0.5);
         }
-        if ring_a > 0.01 {
-            let ring = Rect::new(r.x - 9.0, r.y - 9.0, r.w + 18.0, r.h + 18.0);
-            v3_ring(ui, ring, ring_a);
+        if focused {
+            v3_ring(ui, item);
         }
-        // the icons stay white; only the title dims when the tab is not open
-        let col = if selected || focused { WHITE } else { [189.0 / 255.0, 190.0 / 255.0, 190.0 / 255.0] };
+        // IconTabGroup keeps `selection = {1}`, so only the first title is white; the icons are always white
+        let col = if first { WHITE } else { [189.0 / 255.0, 190.0 / 255.0, 190.0 / 255.0] };
         let ic = Rect::new(r.x + 16.0, r.y + 5.0, 44.0, 44.0);
-        let img = match i {
-            0 => "rbxasset://glyphs/v3/home.png",
-            1 => "rbxasset://glyphs/v3/person.png",
-            2 => "rbxasset://glyphs/v3/play.png",
-            3 => "rbxasset://glyphs/v3/friends.png",
-            _ => "rbxasset://textures/ui/Shell/Icons/ROBUXIconOutlined@1080.png",
-        };
-        ui.image(img, ic, WHITE, 1.0);
-        ui.label(&name.to_uppercase(), Font::Bold, V3_TAB_TEXT, Rect::new(r.x + 72.0, r.y, r.w - 72.0, r.h), Align::Start, Align::Center, col, 1.0);
+        match i {
+            1 => {
+                // AvatarIcon: a 40 px round headshot in the top-left of the 44 px icon box
+                let own = self.user.as_ref().map(|u| u.id).and_then(|u| self.headshots.get(&u));
+                let shot = Rect::new(ic.x, ic.y, 40.0, 40.0);
+                if !own.is_some_and(|h| ui.image_disc(h, shot, 1.0)) {
+                    ui.image("rbxasset://glyphs/v3/person.png", ic, WHITE, 1.0);
+                }
+            }
+            _ => {
+                let img = match i {
+                    0 => "rbxasset://glyphs/v3/home.png",
+                    2 => "rbxasset://glyphs/v3/play.png",
+                    _ => "rbxasset://glyphs/v3/friends.png",
+                };
+                ui.image(img, ic, WHITE, 1.0);
+            }
+        }
+        ui.label(name, Font::Bold, V3_TAB_TEXT, Rect::new(r.x + 72.0, r.y, r.w - 72.0, r.h), Align::Start, Align::Center, col, 1.0);
     }
 
-    /// v3.0 top-right cluster: search, Robux, settings and the account age label.
-    /// v3.0 top-right cluster: search, Robux and settings are focusable, each with a ring and a
-    /// small caps label under it (centres at y 170 in the recording).
-    fn v3_corner(&mut self, ui: &mut Ui, audio: &mut Audio, blocked: bool) {
-        let cy = 170.0;
+    /// v3.0 top-right cluster (GlobalNavOptionGroup): search, Robux and settings, 86x54 buttons flush
+    /// with the right edge. Gamepad focus is a ring on the button and a tooltip under it.
+    fn v3_corner(&mut self, ui: &mut Ui, input: &Input, audio: &mut Audio, blocked: bool) {
+        let cy = V3_NAV_Y;
         let pc = crate::pcgames::only();
         let items: Vec<(usize, f32, &str)> = if pc { vec![(0, 1691.0, "SEARCH"), (2, 1776.0, "SETTINGS")] } else { vec![(0, 1605.0, "SEARCH"), (1, 1691.0, "ROBUX"), (2, 1776.0, "SETTINGS")] };
         let mut chosen = None;
@@ -4719,19 +4748,22 @@ impl Shell {
             let sel = id("corner", *k as u64);
             let f = ui.selectable(sel, r);
             // GlobalNavOption: the pointer alone tints the button; the gamepad focus is the ring on the button itself
+            // HoverButtonBackground: white at 0.9 transparency, UICorner 21 px (not a stadium)
             if ui.hover_id == Some(sel) && !f {
-                ui.pill(r, WHITE, 0.1);
+                ui.rounded(r, 21.0, WHITE, 0.1);
             }
             if f {
-                let (ring_a, _) = v3_anim(100 + *k as u64, true, false, ui.time);
-                v3_ring(ui, r, ring_a);
+                v3_ring(ui, r);
                 ui.label(&s::word(label), Font::Regular, 28.8, Rect::new(cx - 150.0, cy + 46.0, 300.0, 32.0), Align::Center, Align::Center, [189.0 / 255.0, 190.0 / 255.0, 190.0 / 255.0], 1.0);
             }
             let ic = Rect::new(cx - 21.0, cy - 21.0, 42.0, 42.0);
+            // pressed (A or the mouse held on the button) halves the icon
+            let held = (f && input.held_a) || (input.mouse_down && ui.hover_id == Some(sel));
+            let a = if held { 0.5 } else { 1.0 };
             match k {
-                0 => ui.image("rbxasset://glyphs/v3/search.png", ic, WHITE, 1.0),
-                1 => ui.image("rbxasset://textures/ui/Shell/Icons/ROBUXIconOutlined@1080.png", ic, WHITE, 1.0),
-                _ => ui.image("rbxasset://textures/ui/Settings/MenuBarIcons/GameSettingsTab@2x.png", ic, WHITE, 1.0),
+                0 => ui.image("rbxasset://glyphs/v3/search.png", ic, WHITE, a),
+                1 => ui.image("rbxasset://glyphs/v3/goldrobux.png", ic, WHITE, a),
+                _ => ui.image("rbxasset://glyphs/v3/settings.png", ic, WHITE, a),
             };
             if !blocked && ui.pressed(sel) {
                 chosen = Some(*k);
@@ -6031,8 +6063,8 @@ impl Shell {
                     ui.image_cover(&urls[i], r, 1.0);
                 };
                 match prev {
-                    Some((old, ts, dir)) if ui.time - ts < 0.3 => {
-                        let k = ease_in_out_quad((ui.time - ts) / 0.3);
+                    Some((old, ts, dir)) if ui.time - ts < 0.25 => {
+                        let k = ease_in_out_quad((ui.time - ts) / 0.25);
                         let dist = 1920.0 * 0.75;
                         draw(ui, old, -dir * dist * k);
                         draw(ui, index, dir * dist * (1.0 - k));
@@ -6291,60 +6323,40 @@ fn draw_sidebar_panel(ui: &mut Ui, items: &[String], interactive: bool, offset: 
     picked
 }
 
-/// Templates/BaseScreen: back icon + "BACK", title at y=122
-/// The focus ring of a v3.0 pill: a steady 3px outline with a brighter patch travelling round it.
-thread_local! {
-    static V3_ANIM: std::cell::RefCell<std::collections::HashMap<u64, (f32, f32, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Eased ring and fill alphas for one v3.0 pill, stepped by the time since it was last drawn.
-fn v3_anim(key: u64, ring: bool, fill: bool, now: f32) -> (f32, f32) {
-    V3_ANIM.with(|m| {
-        let mut m = m.borrow_mut();
-        let e = m.entry(key).or_insert((if ring { 1.0 } else { 0.0 }, if fill { 1.0 } else { 0.0 }, now));
-        let dt = (now - e.2).clamp(0.0, 0.1);
-        e.2 = now;
-        let step = |v: f32, target: bool, secs: f32| if target { (v + dt / secs).min(1.0) } else { (v - dt / secs).max(0.0) };
-        e.0 = step(e.0, ring, 0.13);
-        e.1 = step(e.1, fill, 0.27);
-        (e.0, e.1)
-    })
-}
-
-fn v3_ring(ui: &mut Ui, ring: Rect, fade: f32) {
-    ui.pill_ring(ring, WHITE, 0.6 * fade);
-    // the light: windows of the same ring art, brightest at the head and fading behind it
+/// UIBlox XLargePill / LargePill selection cursor: an opaque 3 px stadium outline under a UIGradient
+/// from white to grey (0.336) whose axis turns 2 degrees per frame (120 deg/s at 60 fps). It appears
+/// and vanishes with focus, no tween. The gradient is applied by tinting small clipped cells of the
+/// ring, so the art itself stays a plain white outline.
+fn v3_ring(ui: &mut Ui, ring: Rect) {
+    let (sn, cs) = (ui.time * 120.0).to_radians().sin_cos();
+    // UIGradient maps 0..1 across the box's extent along the rotated axis
+    let extent = (ring.w * cs).abs() + (ring.h * sn).abs();
+    let (cx, cy) = (ring.x + ring.w * 0.5, ring.y + ring.h * 0.5);
     let rad = ring.h * 0.5;
-    let straight = ring.w - ring.h;
-    let arc = std::f32::consts::PI * rad;
-    let per = 2.0 * straight + 2.0 * arc;
-    let head = (ui.time * 0.6).fract() * per;
-    let step = 2.0;
-    let n = (per / step) as usize;
-    for k in 0..n {
-        let d = k as f32 * step;
-        let behind = (head - d).rem_euclid(per) / per;
-        let a = (1.0 - behind / 0.45).clamp(0.0, 1.0).powf(1.6) * 0.95;
-        if a < 0.03 {
-            continue;
+    let half_straight = ring.w * 0.5 - rad;
+    let cell = 6.0;
+    let mut y = (ring.y / cell).floor() * cell;
+    while y < ring.y + ring.h {
+        let mut x = (ring.x / cell).floor() * cell;
+        while x < ring.x + ring.w {
+            let (px, py) = (x + cell * 0.5, y + cell * 0.5);
+            let qx = ((px - cx).abs() - half_straight).max(0.0);
+            let d = (qx * qx + (py - cy) * (py - cy)).sqrt() - rad;
+            // keep the cells the 3 px band can touch (band centre 1.5 px inside the edge)
+            if (d + 1.5).abs() < 1.5 + cell * 0.75 {
+                let t = (((px - cx) * cs + (py - cy) * sn) / extent + 0.5).clamp(0.0, 1.0);
+                let g = 1.0 - t * (1.0 - 0.336);
+                ui.push_clip(Rect::new(x, y, cell, cell));
+                ui.pill_ring(ring, [g; 3], 1.0);
+                ui.pop_clip();
+            }
+            x += cell;
         }
-        let (x, y) = if d < straight {
-            (ring.x + rad + d, ring.y + 1.5)
-        } else if d < straight + arc {
-            let t = (d - straight) / rad - std::f32::consts::FRAC_PI_2;
-            (ring.x + ring.w - rad + (rad - 1.5) * t.cos(), ring.y + rad + (rad - 1.5) * t.sin())
-        } else if d < 2.0 * straight + arc {
-            (ring.x + ring.w - rad - (d - straight - arc), ring.y + ring.h - 1.5)
-        } else {
-            let t = (d - 2.0 * straight - arc) / rad + std::f32::consts::FRAC_PI_2;
-            (ring.x + rad + (rad - 1.5) * t.cos(), ring.y + rad + (rad - 1.5) * t.sin())
-        };
-        ui.push_clip(Rect::new(x - step * 0.5, y - 5.0, step, 10.0));
-        ui.pill_ring(ring, WHITE, a * fade);
-        ui.pop_clip();
+        y += cell;
     }
 }
 
+/// Templates/BaseScreen: back icon + "BACK", title at y=122
 fn back_and_title(ui: &mut Ui, title: &str) {
     let sa = SAFE;
     let v3 = V3_ON.load(std::sync::atomic::Ordering::Relaxed);
@@ -6657,11 +6669,11 @@ fn draw_v3_hints(ui: &mut Ui) {
     // two hints with the same words (Search on Y and on X) read as a glitch
     let mut seen = Vec::new();
     items.retain(|(_, t)| if seen.contains(t) { false } else { seen.push(t.clone()); true });
-    // ContextBar: a 52 px pill, 16 px padding, 24 px between items, 36 px key art, 8 px to the label
+    // ContextBar: a 52 px pill centred on the title-safe bottom edge, 16 px padding, 24 px between items, 36 px key art, 8 px to the label
     let size = 18.0;
     let widths: Vec<f32> = items.iter().map(|(img, t)| hint_glyph_w(img) + 8.0 + ui.measure(t, Font::Semibold, size)).collect();
     let total: f32 = widths.iter().sum::<f32>() + 24.0 * (items.len() as f32 - 1.0) + 32.0;
-    let r = Rect::new((1920.0 - total) * 0.5, SAFE.y + SAFE.h - 22.0 - 52.0, total, 52.0);
+    let r = Rect::new((1920.0 - total) * 0.5, SAFE.y + SAFE.h - 26.0, total, 52.0);
     ui.pill(r, [17.0 / 255.0, 18.0 / 255.0, 20.0 / 255.0], 0.8);
     let mut x = r.x + 16.0;
     for ((img, text), w) in items.iter().zip(widths) {
