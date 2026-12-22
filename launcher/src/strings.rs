@@ -87,6 +87,7 @@ pub const ROBUX_BALANCE_OVERLAY_PHRASE: &str =
     "Your ROBUX balance is shared across every platform you play ROBLOX on. Purchases made in this launcher are simulated and only last until you close it.";
 pub const RETURN_TO_EDIT: &str = "Return to edit";
 pub const MORE_GAMES: &str = "More Games";
+pub const MORE_EXPERIENCES: &str = "More Experiences";
 pub const MY_COLLECTION: &str = "My Collection";
 pub const SWAP_AVATAR: &str = "Swap Avatar";
 pub const SEE_ALL: &str = "See All";

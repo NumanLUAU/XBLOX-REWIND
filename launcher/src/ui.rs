@@ -617,6 +617,31 @@ impl Ui {
         true
     }
 
+    /// An image clipped to the ellipse inscribed in `r` (UICorner 0.5), drawn as a triangle fan.
+    pub fn image_disc(&mut self, key: &str, r: Rect, alpha: f32) -> bool {
+        let Some((idx, _, _)) = self.texture(key) else { return false };
+        let r = r.offset(self.translate.x, self.translate.y);
+        let o = self.offset + Vec2::new(r.x * self.sx, r.y) * self.scale;
+        let s = Vec2::new(r.w * self.sx, r.h) * self.scale;
+        let c = o + s * 0.5;
+        let color = [1.0, 1.0, 1.0, alpha * self.alpha];
+        const N: usize = 96;
+        self.batch(idx);
+        let at = |i: usize| {
+            let a = i as f32 / N as f32 * std::f32::consts::TAU;
+            (Vec2::new(c.x + a.cos() * s.x * 0.5, c.y + a.sin() * s.y * 0.5), [0.5 + 0.5 * a.cos(), 0.5 + 0.5 * a.sin()])
+        };
+        for i in 0..N {
+            let (p0, u0) = at(i);
+            let (p1, u1) = at(i + 1);
+            for (p, uv) in [(c, [0.5, 0.5]), (p0, u0), (p1, u1)] {
+                self.frame.vertices.push(UiVertex { pos: p.into(), uv, color });
+            }
+        }
+        self.frame.batches.last_mut().unwrap().count += 3 * N as u32;
+        true
+    }
+
     /// Image with an explicit UV rect (ImageRectOffset/ImageRectSize).
     pub fn image_uv(&mut self, key: &str, r: Rect, uv: [f32; 4], alpha: f32) -> bool {
         let Some((idx, _, _)) = self.texture(key) else { return false };
@@ -678,6 +703,14 @@ impl Ui {
         let key = format!("rbxasset://glyphs/v3/stadium_{rad}.png");
         let (tw, th) = (4.0 * rad as f32, 2.0 * rad as f32);
         self.nine_slice(&key, r, [rad as f32, 0.0, tw - rad as f32, th], c, alpha);
+    }
+
+    /// A filled rectangle with `rad` px corners (UICorner with a pixel radius), from the same art as `pill`.
+    pub fn rounded(&mut self, r: Rect, rad: f32, c: [f32; 3], alpha: f32) {
+        let rad = (rad.round() as i32).clamp(4, 60).min((r.h * 0.5) as i32).max(4);
+        let key = format!("rbxasset://glyphs/v3/stadium_{rad}.png");
+        let q = rad as f32;
+        self.nine_slice(&key, r, [q, q, 3.0 * q, q], c, alpha);
     }
 
     /// The 3px stadium outline at the same radius rules as `pill`.

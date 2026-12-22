@@ -86,6 +86,8 @@ pub struct Input {
     pub clicked: bool,
     /// left button held (dragging)
     pub mouse_down: bool,
+    /// A (pad or Enter) is currently held down; v3 tabs keep their pressed overlay while it is
+    pub held_a: bool,
     pub wheel: f32,
     pub wheel_x: f32,
     /// Right stick / mouse parallax for the background camera, -1..1
@@ -137,6 +139,9 @@ impl Input {
         if !self.pad_event {
             LAST_DEVICE.store(1, Ordering::Relaxed);
         }
+        if b == Btn::A {
+            self.held_a = true;
+        }
         self.pressed.push(b);
         self.any_activity = true;
     }
@@ -149,6 +154,9 @@ impl Input {
         let PhysicalKey::Code(code) = key else { return };
         if state == ElementState::Released {
             if let Some(b) = map_key(code, text_mode) {
+                if b == Btn::A {
+                    self.held_a = false;
+                }
                 self.released.push(b);
             }
             return;
@@ -264,6 +272,9 @@ impl Input {
                 }
                 EventType::ButtonReleased(b, _) => {
                     if let Some(m) = map_pad(b) {
+                        if m == Btn::A {
+                            self.held_a = false;
+                        }
                         self.released.push(m);
                         if self.held_dir.map(|h| h.0) == Some(m) {
                             self.held_dir = None;

@@ -184,7 +184,25 @@ impl Config {
         cfg
     }
     pub fn save(&self) {
-        if let Ok(s) = serde_json::to_vec_pretty(self) {
+        let mut out = self.clone();
+        // XBOX_UI_OVERRIDE only pins a test run: keep the file's own value for those keys (or none)
+        if let Ok(o) = std::env::var("XBOX_UI_OVERRIDE") {
+            let disk: Option<Config> = std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            for kv in o.split(';') {
+                if let Some((k, _)) = kv.split_once('=') {
+                    let k = k.trim();
+                    match disk.as_ref().and_then(|d| d.ui.get(k)) {
+                        Some(v) => {
+                            out.ui.insert(k.to_string(), v.clone());
+                        }
+                        None => {
+                            out.ui.remove(k);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(s) = serde_json::to_vec_pretty(&out) {
             let _ = std::fs::write(Self::path(), s);
         }
     }
