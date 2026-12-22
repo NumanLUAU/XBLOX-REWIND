@@ -1,5 +1,30 @@
 changelog
 
+v2.1.0
+
+redesigned v3 menu, ported from the original xbox shell source.
+. tabs are title case (home, discover, avatar, friends) on one line with the search, robux and settings buttons.
+. only the first tab title is white, the rest are grey, like the original.
+. the focus ring is an opaque outline with a white to grey gradient that spins.
+. a tab opens when you let go of a, and holding a dims it.
+. the avatar tab shows your round headshot.
+. the robux and settings buttons use the real gold robux and settings icons.
+. the hint pill sits on the bottom edge of the safe area, with the real a, b, x and y key icons.
+. games rows, hero, vote bar and popup text match the original numbers.
+. the image slide is 0.25 seconds.
+
+lighting and terrain.
+. the after 2022 lighting option is gone. only before 2020 and after 2020 are left.
+. one soft bloom and edge vignette in every menu version.
+. the 2018 avatar editor has a lit character, a soft window glow and light shafts.
+. terrain is a port of the 2018 smooth terrain renderer with the real textures.
+. the xbox menu avatar is smaller.
+
+fixes.
+. the robux page no longer soft locks. b goes back.
+. user descriptions load again.
+. pc games and the file pickers no longer start powershell, reg or taskkill, so antivirus has less to flag.
+
 v2.0.0
 
 new menu look (v3).

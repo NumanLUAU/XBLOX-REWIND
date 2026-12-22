@@ -4706,9 +4706,6 @@ impl Shell {
             ui.pill(r, WHITE, 0.2);
         }
         let item = Rect::new(r.x - 9.0, r.y - 9.0, r.w + 18.0, r.h + 18.0);
-        if held {
-            ui.pill(item, [57.0 / 255.0, 59.0 / 255.0, 61.0 / 255.0], 0.5);
-        }
         if focused {
             v3_ring(ui, item);
         }
@@ -4734,6 +4731,10 @@ impl Shell {
             }
         }
         ui.label(name, Font::Bold, V3_TAB_TEXT, Rect::new(r.x + 72.0, r.y, r.w - 72.0, r.h), Align::Start, Align::Center, col, 1.0);
+        // drawn last: in the source the overlay sits above the icon and the title, so A held dims them too
+        if held {
+            ui.pill(item, [57.0 / 255.0, 59.0 / 255.0, 61.0 / 255.0], 0.5);
+        }
     }
 
     /// v3.0 top-right cluster (GlobalNavOptionGroup): search, Robux and settings, 86x54 buttons flush
@@ -4741,7 +4742,7 @@ impl Shell {
     fn v3_corner(&mut self, ui: &mut Ui, input: &Input, audio: &mut Audio, blocked: bool) {
         let cy = V3_NAV_Y;
         let pc = crate::pcgames::only();
-        let items: Vec<(usize, f32, &str)> = if pc { vec![(0, 1691.0, "SEARCH"), (2, 1776.0, "SETTINGS")] } else { vec![(0, 1605.0, "SEARCH"), (1, 1691.0, "ROBUX"), (2, 1776.0, "SETTINGS")] };
+        let items: Vec<(usize, f32, &str)> = if pc { vec![(0, 1691.0, "SEARCH"), (2, 1777.0, "SETTINGS")] } else { vec![(0, 1605.0, "SEARCH"), (1, 1691.0, "ROBUX"), (2, 1777.0, "SETTINGS")] };
         let mut chosen = None;
         for (k, cx, label) in &items {
             let r = Rect::new(cx - 43.0, cy - 27.0, 86.0, 54.0);
